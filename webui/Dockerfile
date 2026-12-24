@@ -34,7 +34,8 @@ FROM ${BASE} AS app
 # hadolint ignore=DL3002
 USER 0
 # apk checks each package's signature. Open WebUI supports Python 3.12 at most.
-RUN apk add --no-cache python-3.12 py3.12-pip libstdc++ tzdata
+# The base pins its own packages to exact versions, which would hold back updates.
+RUN sed -i 's/=.*//' /etc/apk/world && apk upgrade --no-cache && apk add --no-cache python-3.12 py3.12-pip libstdc++ tzdata
 COPY --from=source /backend/requirements-slim.lock /tmp/build/
 RUN python3.12 -m venv --without-pip /app/venv \
  && python3.12 -m pip --python /app/venv/bin/python install --no-cache-dir --no-deps --require-hashes --only-binary :all: \
