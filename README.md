@@ -35,7 +35,7 @@ All four are in two Python packages, cryptography and Pillow, whose versions Ope
 
 For v0.14.3, all 5,100 files of the web page and all of the server's code came out identical to those in Open WebUI's own image.
 
-It is the *slim* variant, which fits a Pi: about 250 MB of memory when idle, and a download of a bit over 200 MB. It leaves out what runs on the machine itself: local embedding and speech models, readers for PDF and Word files, and document search. Text files can be attached and go to the model whole.
+It is the *slim* variant, which fits a Pi: about 250 MB of memory when idle, and a 220 MB download. It leaves out what runs on the machine itself: local embedding and speech models, readers for PDF and Word files, and document search. Text files can be attached and go to the model whole.
 
 Its version looks like `v0.14.3-h3`, and its git tag has `webui-` in front. It is built, tested, scanned and signed by its own workflow under the same rules as LiteLLM's: 72 hours after a release at the earliest, and at least weekly. If a release tag that was built here before is moved to another commit, nothing is built.
 
@@ -214,10 +214,10 @@ Every Open WebUI build runs `ci/smoke-test-webui.sh` on both, with a stand-in fo
 
 Every build of the proxy runs the tests in `egress/main_test.go` and `ci/smoke-test-egress.sh` on both: the listed providers answer through it, and other hosts, and other names behind a listed host, are refused.
 
-In an amd64 sandbox, `install.sh --egress` was run on a stack without Open WebUI, with a stand-in for the signature check: an upgrade that kept the database, a failed one that went back, an update of the proxy, and a broken proxy release that was rolled back.
+In an amd64 sandbox, `install.sh --egress` was run on a stack without Open WebUI, with a stand-in for the signature check: an upgrade that kept the database, a failed one that went back, an update of the proxy, and a broken proxy release that was rolled back. A new install was run the same way.
 
 The whole stack was also installed with `install.sh` in an amd64 sandbox, with an earlier Open WebUI image that had the same application on a Debian base, from a private registry and with a stand-in for the signature check: a chat in a real browser through LiteLLM, an update of Open WebUI, and a release made to damage its data and hang, which was rolled back with the data intact.
 
 Before the LiteLLM image was rebuilt, the installer and updater were also run with LiteLLM's own images in an amd64 sandbox: an update killed halfway, a release made to crash at start, `--rollback`, and Postgres 17.11 to 17.12.
 
-**Not tested:** a real Pi; the systemd timer (checked with `systemd-analyze verify` only); a real provider request; notifications to a real endpoint; the signature check of the first published images, which can only run after they exist.
+**Not tested:** a real Pi; the systemd timer (checked with `systemd-analyze verify` only); a real provider request; notifications to a real endpoint. The signatures of the published images are checked by the workflow that publishes them, with the same script that runs on the Pi.
