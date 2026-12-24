@@ -10,7 +10,7 @@ updates:
       interval: weekly
     cooldown:
       default-days: 7
-  # The node and python images that Open WebUI is built with.
+  # The node image that Open WebUI's page is built with.
   - package-ecosystem: docker
     directory: /webui
     schedule:
@@ -18,8 +18,8 @@ updates:
     cooldown:
       default-days: 3
     ignore:
-      # Open WebUI's lock files are made for these versions.
-      - dependency-name: python
-        update-types: [version-update:semver-minor, version-update:semver-major]
+      # Open WebUI's lock file is made for this version.
       - dependency-name: node
         update-types: [version-update:semver-major]
+      # The workflow moves this one.
+      - dependency-name: chainguard/wolfi-base

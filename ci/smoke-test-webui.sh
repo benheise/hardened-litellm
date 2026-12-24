@@ -138,7 +138,7 @@ ok "backup and restore bring back exactly what was saved; a cut-off backup is re
 docker exec -i open-webui python - <<'PY' || fail "the image holds something it should not"
 import os, sys
 bad = [p for d in ("/bin", "/usr/bin", "/sbin", "/usr/sbin", "/usr/local/bin") for n in
-       ("sh", "bash", "dash", "busybox", "env", "apt", "apt-get", "dpkg", "pip", "pip3", "curl", "wget", "node", "gcc")
+       ("sh", "bash", "dash", "busybox", "env", "apt", "apt-get", "dpkg", "apk", "pip", "pip3", "curl", "wget", "node", "gcc")
        if os.path.lexists(p := os.path.join(d, n))]
 for root, dirs, files in os.walk("/", followlinks=False):
     if root in ("/proc", "/sys", "/dev", "/tmp", "/run/secrets", "/app/backend/data"):
@@ -157,7 +157,7 @@ if int(status["CapEff"], 16) or os.getuid() != 65532:
 for name in ("LICENSE", "LICENSE_HISTORY", "LICENSE_NOTICE"):
     if not os.path.exists("/app/" + name):
         bad.append("no " + name)
-import bz2, ctypes, lzma, sqlite3, ssl, uuid, zlib  # the libraries that assemble.py adds
+import bz2, ctypes, lzma, sqlite3, ssl, uuid, zlib  # the system libraries it needs are there
 import lxml.etree, numpy, PIL.Image, psycopg, xmlsec
 print("\n".join(bad[:20]))
 sys.exit(bool(bad))

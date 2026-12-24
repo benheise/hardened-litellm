@@ -4,7 +4,7 @@
 #   commit=...                  the commit of Open WebUI's release
 #   release=vX.Y.Z              its version
 #   version=vX.Y.Z-hN           the name of this build (N = BUILD_NUMBER)
-#   base=gcr.io/...@sha256:...  the newest distroless base image, verified
+#   base=cgr.dev/...@sha256:... the newest Wolfi base image, verified
 #   build=true|false            false when a scheduled run has nothing to do
 #
 # Open WebUI signs neither its images nor its tags. What stands in for that:
@@ -14,7 +14,7 @@
 # name the same commit.
 #
 # A scheduled run (EVENT=schedule) builds only for a newer release, or when the
-# last build is 6 days old, to take newer Debian packages.
+# last build is 6 days old, to take newer Wolfi packages.
 #
 # Needs a checkout with tags, git, curl, docker (buildx), cosign 3.x, jq.
 # GH_TOKEN, if set, is used to read the release list.
@@ -52,13 +52,13 @@ if [[ "$release" == "$last_release" ]]; then
   [[ "$before" == "$commit" ]] || { echo "the tag $release was MOVED: $last was built from ${before:-an unknown commit}, now it names $commit. Not building anything" >&2; exit 1; }
 fi
 
-base=gcr.io/distroless/cc-debian13
-digest=$(docker buildx imagetools inspect "$base:nonroot" --format '{{json .Manifest}}' | jq -r .digest)
-[[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "cannot resolve $base:nonroot" >&2; exit 1; }
+base=${BASE_IMAGE:-cgr.dev/chainguard/wolfi-base}
+digest=$(docker buildx imagetools inspect "$base:latest" --format '{{json .Manifest}}' | jq -r .digest)
+[[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "cannot resolve $base:latest" >&2; exit 1; }
 trust=()
 [[ -z "${COSIGN_TRUSTED_ROOT:-}" ]] || trust=(--trusted-root "$COSIGN_TRUSTED_ROOT")
-cosign verify "${trust[@]}" --certificate-identity keyless@distroless.iam.gserviceaccount.com \
-  --certificate-oidc-issuer https://accounts.google.com "$base@$digest" >/dev/null || { echo "verification FAILED for $base@$digest; not building anything" >&2; exit 1; }
+cosign verify "${trust[@]}" --certificate-identity https://github.com/chainguard-images/images/.github/workflows/release.yaml@refs/heads/main \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com "$base@$digest" >/dev/null || { echo "verification FAILED for $base@$digest; not building anything" >&2; exit 1; }
 
 build=true
 if [[ "${EVENT:-}" == schedule && "$release" == "$last_release" ]]; then

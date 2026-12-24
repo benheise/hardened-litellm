@@ -1,5 +1,5 @@
-# Open WebUI (the slim build) without a shell or a package manager, on Google's
-# distroless base.
+# Open WebUI (the slim build) without a shell or a package manager, on nothing
+# but the Wolfi (Chainguard) packages it needs.
 #
 # Open WebUI doesn't sign its images, so this doesn't start from one. It builds
 # from the source of a release, named by its commit, the way upstream's own
@@ -7,12 +7,12 @@
 # against the hashes in Open WebUI's lock files. Its code and its branding are
 # unchanged (LICENSE, clause 4).
 #
-# Build:  docker buildx build -t hardened-open-webui webui
+# Build:  docker buildx build -t hardened-open-webui -f webui/Dockerfile .
 # .github/workflows/webui.yml moves SOURCE_COMMIT, WEBUI_RELEASE and BASE,
-# Dependabot the node and python images.
+# Dependabot the node image.
 ARG SOURCE_COMMIT=dd63cdd5ee1124ca10ac73bdea8fae7744dc5be5
 ARG WEBUI_RELEASE=v0.14.3
-ARG BASE=gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
+ARG BASE=cgr.dev/chainguard/wolfi-base@sha256:0832f44406b8c9adac5783a829e2cae1daa7a7f32f56e61135f13151995385fc
 
 FROM scratch AS source
 ARG SOURCE_COMMIT
@@ -29,22 +29,34 @@ ARG SOURCE_COMMIT
 ENV APP_BUILD_HASH=${SOURCE_COMMIT}
 RUN npm run build && find build -type f -name '*.map' -delete
 
-FROM python:3.12-slim-trixie@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76 AS app
-# 1: take the newest Debian packages (needs deb.debian.org). CI does.
-ARG DEBIAN_UPGRADE=0
-RUN if [ "$DEBIAN_UPGRADE" = 1 ]; then apt-get update -q && apt-get upgrade -qy; fi
-COPY --from=source /backend/requirements-slim.lock /tmp/
-RUN pip install --no-cache-dir --no-deps --require-hashes --only-binary :all: --root-user-action ignore -r /tmp/requirements-slim.lock
+FROM ${BASE} AS app
+# Builder stage only; the final image runs as 65532.
+# hadolint ignore=DL3002
+USER 0
+# apk checks each package's signature. Open WebUI supports Python 3.12 at most.
+RUN apk add --no-cache python-3.12 py3.12-pip libstdc++ tzdata
+COPY --from=source /backend/requirements-slim.lock /tmp/build/
+RUN python3.12 -m venv --without-pip /app/venv \
+ && python3.12 -m pip --python /app/venv/bin/python install --no-cache-dir --no-deps --require-hashes --only-binary :all: \
+      --root-user-action ignore -r /tmp/build/requirements-slim.lock \
+ && find /app/venv/bin -mindepth 1 ! -name 'python*' -delete
 COPY --from=source /backend/open_webui /app/backend/open_webui
 COPY --from=source /CHANGELOG.md /package.json /LICENSE /LICENSE_HISTORY /LICENSE_NOTICE /app/
 COPY --from=frontend /app/build /app/build
-COPY start.py data.py /app/
-COPY assemble.py /tmp/
-RUN python -m compileall -q /app/backend/open_webui && python /tmp/assemble.py /out
+COPY webui/start.py webui/data.py /app/
+# Root owns the application, so the running process can't change it even
+# without a read-only filesystem. Only the data folder is the process's own.
+RUN python3.12 -m compileall -q /app/backend/open_webui \
+ && chown -R 0:0 /app && chmod -R a+rX,go-w /app \
+ && mkdir /app/backend/data && chown 65532:65532 /app/backend/data \
+ && rm -rf /tmp/* /root/.cache
+# Last, because it removes the shell and apk itself. The package database
+# stays, so scanners still see every package.
+COPY image/finish.py /finish.py
+RUN ["/usr/bin/python3.12", "/finish.py", "ca-certificates-bundle", "libstdc++", "python-3.12", "tzdata", "wolfi-baselayout"]
 
-FROM ${BASE}
-COPY --from=app /out /
-COPY --from=app --chown=65532:65532 /data /app/backend/data
+FROM scratch
+COPY --from=app / /
 ARG SOURCE_COMMIT WEBUI_RELEASE
 ARG HARDENED_VERSION=dev
 LABEL org.opencontainers.image.source=https://github.com/benheise/hardened-litellm \
@@ -52,8 +64,9 @@ LABEL org.opencontainers.image.source=https://github.com/benheise/hardened-litel
       org.opencontainers.image.description="Unofficial minimal build of Open WebUI; not made or endorsed by Open WebUI Inc." \
       org.opencontainers.image.version=${HARDENED_VERSION} \
       org.opencontainers.image.licenses=LicenseRef-Open-WebUI
-ENV PATH=/usr/local/bin:/usr/bin \
+ENV PATH=/app/venv/bin:/usr/bin \
     HOME=/tmp \
+    SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
     LANG=C.UTF-8 \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -73,4 +86,4 @@ WORKDIR /app/backend
 USER 65532:65532
 EXPOSE 8080/tcp
 VOLUME /app/backend/data
-ENTRYPOINT ["/usr/local/bin/python3", "/app/start.py"]
+ENTRYPOINT ["/app/venv/bin/python", "/app/start.py"]

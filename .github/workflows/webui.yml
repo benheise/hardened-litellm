@@ -7,7 +7,7 @@ name: webui
 on:
   push:
     branches: ["**"]
-    paths: ["webui/**", "ci/*webui*", "ci/scan.sh", "ci/publish.sh", "scripts/**", "deploy/stack.yml", ".github/workflows/webui.yml"]
+    paths: ["webui/**", "ci/*webui*", "ci/scan.sh", "ci/publish.sh", "image/finish.py", "scripts/**", "deploy/stack.yml", ".github/workflows/webui.yml"]
   schedule:
     - cron: "47 9 * * *"
   workflow_dispatch:
@@ -82,8 +82,8 @@ jobs:
           RELEASE: ${{ needs.plan.outputs.release }}
           VERSION: ${{ needs.plan.outputs.version }}
         run: |
-          docker build --progress plain --build-arg "SOURCE_COMMIT=$COMMIT" --build-arg "BASE=$BASE" --build-arg DEBIAN_UPGRADE=1 \
-            --build-arg "WEBUI_RELEASE=$RELEASE" --build-arg "HARDENED_VERSION=$VERSION" -t webui-ci:test webui
+          docker build --progress plain --build-arg "SOURCE_COMMIT=$COMMIT" --build-arg "BASE=$BASE" \
+            --build-arg "WEBUI_RELEASE=$RELEASE" --build-arg "HARDENED_VERSION=$VERSION" -t webui-ci:test -f webui/Dockerfile .
       - name: Smoke test
         run: ci/smoke-test-webui.sh webui-ci:test
       - name: Scan and write the SBOM
