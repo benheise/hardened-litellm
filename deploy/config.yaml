@@ -1,0 +1,40 @@
+# LiteLLM settings. After a change: cd /opt/stacks/litellm && sudo docker compose restart litellm
+# Never write a key here. A key goes in its own file (README, "Provider keys").
+
+model_list:
+  # Each entry opens every model of one provider, under its own name, for
+  # example "anthropic/claude-haiku-5-5". An entry without a key file does
+  # nothing: its requests fail. Delete the providers you don't use.
+  - model_name: anthropic/*
+    litellm_params:
+      model: anthropic/*
+      api_key: os.environ/ANTHROPIC_API_KEY
+  - model_name: openai/*
+    litellm_params:
+      model: openai/*
+      api_key: os.environ/OPENAI_API_KEY
+  - model_name: gemini/*
+    litellm_params:
+      model: gemini/*
+      api_key: os.environ/GEMINI_API_KEY
+  # A local model server, for example Ollama on another machine:
+  # - model_name: local/qwen
+  #   litellm_params:
+  #     model: ollama_chat/qwen3:8b
+  #     api_base: http://192.168.1.50:11434
+
+litellm_settings:
+  drop_params: true             # ignore a parameter that the chosen provider doesn't know
+  num_retries: 2
+  request_timeout: 600
+  max_budget: 25                # US dollars for the whole gateway...
+  budget_duration: 30d          # ...in this period; then it refuses requests
+  turn_off_message_logging: true
+
+general_settings:
+  trusted_proxy_ranges: []                  # clients connect directly, no reverse proxy in front
+  master_key: os.environ/LITELLM_MASTER_KEY
+  database_url: os.environ/DATABASE_URL
+  database_connection_pool_limit: 5
+  store_prompts_in_spend_logs: false        # keep prompts and answers out of the database
+  maximum_spend_logs_retention_period: 90d

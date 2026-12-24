@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily check for a newer verified LiteLLM release
+
+[Timer]
+# After the pihole-hardened (04:30) and torproxy-hardened (05:15) updates, on
+# hosts that run them: this one needs DNS.
+OnCalendar=*-*-* 06:15
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

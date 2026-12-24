@@ -1,0 +1,142 @@
+# Compose stack for LiteLLM on a Raspberry Pi 5 (or any arm64/amd64 Docker host).
+#
+# deploy/pi-updater/install.sh sets all of this up: it saves this file as
+# /opt/stacks/litellm/compose.yaml, makes the secrets, and installs the updater
+# that moves the LiteLLM digest below to the newest verified release.
+#
+# Never switch an image to a tag such as :latest so that a manager can
+# "auto-update" it: nothing would check a signature, and a tag can be moved.
+# LiteLLM's own `latest` tag carried malware for a few hours on 2026-10-21.
+name: litellm
+
+services:
+  litellm:
+    # v1.114.2 when this file was written; the updater rewrites the digest.
+    # `sudo litellm-update.sh --status` prints the version that runs.
+    image: ghcr.io/berriai/litellm@sha256:bbd6a42197374609fba9da8ca2e4a48d96cae2c60662d94ecd4627fe3481bec3
+    container_name: litellm
+    restart: unless-stopped
+    # start.sh reads the keys from files, then runs the image's own entrypoint.
+    # That way no key shows up in "docker inspect" or in this file.
+    entrypoint: ["/bin/sh", "/etc/litellm/start.sh"]
+    command: ["--config", "/etc/litellm/config.yaml", "--port", "4000"]
+    user: "65532:65532"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777
+      - /app/.cache:rw,noexec,nosuid,nodev,size=128m,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    # If the Pi runs out of memory anyway, the kernel kills this before Pi-hole.
+    # The limits need memory cgroups, which Raspberry Pi OS can have switched
+    # off; install.sh checks (README, "Raspberry Pi notes").
+    mem_limit: 2g
+    memswap_limit: 2g
+    cpus: 3
+    oom_score_adj: 500
+    stop_grace_period: 30s
+    environment:
+      LITELLM_MODE: PRODUCTION            # don't read a .env file
+      LITELLM_DISABLE_LATEST_RELEASE_CHECK: "true"
+      # LiteLLM downloads its current model price list (data, not code) from
+      # GitHub when it starts. Leave that on: a request to a model without a
+      # known price counts as free, so budgets don't stop it. The list inside
+      # v1.114.2 lacks Claude Sonnet 5.6 and Opus 5.6, for example. To allow no
+      # such download: LITELLM_OFFLINE_MODE: "true".
+      LITELLM_TELEMETRY_DISABLED: "true"
+      LITELLM_MIGRATION_DIR: /tmp/litellm-migrations   # the root filesystem is read-only
+      STORE_MODEL_IN_DB: "False"          # models come from config.yaml only, not from the admin UI
+      NO_DOCS: "True"                     # no public API browser
+      NO_REDOC: "True"
+      NO_OPENAPI: "True"
+      NO_SWAGGER: "True"
+    volumes:
+      - ./config.yaml:/etc/litellm/config.yaml:ro
+      - ./start.sh:/etc/litellm/start.sh:ro
+      # One file per variable, named after it: LITELLM_MASTER_KEY, ANTHROPIC_API_KEY...
+      - ./secrets/litellm:/run/secrets/litellm:ro
+    ports:
+      # Explicit IPv4 addresses only: a bare "4000:4000" listens on every
+      # interface, IPv6 included, and Docker's published ports bypass ufw.
+      - "127.0.0.1:4000:4000"
+      # LAN clients: set LITELLM_LAN_IP in .env to this host's LAN address and
+      # uncomment (install.sh --lan-ip does both). This is plain HTTP, so keys
+      # and prompts cross the LAN unencrypted (README, "Reaching it").
+      # - "${LITELLM_LAN_IP:?set LITELLM_LAN_IP to this host's LAN IPv4 address}:4000:4000"
+    networks:
+      - litellm-internal
+      - litellm
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      # Answers 503 when the database is gone.
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4000/health/readiness', timeout=8)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      # A first start creates the database tables, which takes minutes on a Pi.
+      start_period: 5m
+      start_interval: 5s
+    logging: &logging
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  db:
+    # postgres:17-alpine (17.12). Docker's official images have no cosign
+    # signature, so the updater only reports a newer one;
+    # `sudo litellm-update.sh --update-postgres` installs it.
+    # Stay on 17: a new major version cannot read the old data directory.
+    image: postgres@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+    container_name: litellm-db
+    restart: unless-stopped
+    user: "70:70"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777
+      - /var/run/postgresql:rw,noexec,nosuid,nodev,size=1m,mode=0700,uid=70,gid=70
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 512m
+    memswap_limit: 512m
+    cpus: 2
+    shm_size: 128m
+    stop_grace_period: 1m
+    environment:
+      POSTGRES_USER: litellm
+      POSTGRES_DB: litellm
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+      POSTGRES_INITDB_ARGS: --data-checksums --auth-host=scram-sha-256
+    volumes:
+      - db-data:/var/lib/postgresql/data
+      - ./secrets/db_password:/run/secrets/db_password:ro
+    # No route out, no published port: only LiteLLM can reach it.
+    networks:
+      - litellm-internal
+    healthcheck:
+      test: ["CMD", "pg_isready", "-q", "-h", "127.0.0.1", "-U", "litellm", "-d", "litellm"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 2m
+      start_interval: 2s
+    logging: *logging
+
+networks:
+  litellm-internal:
+    name: litellm-internal
+    internal: true
+  litellm:
+    # Fixed name so other stacks can join it as an external network and use
+    # http://litellm:4000 without a published port.
+    name: litellm
+
+volumes:
+  # Virtual keys, budgets and spend. "docker compose down -v" deletes it.
+  db-data:

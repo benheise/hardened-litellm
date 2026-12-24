@@ -1,0 +1,41 @@
+[Unit]
+Description=Update the LiteLLM deployment to the newest verified release
+Documentation=https://docs.litellm.ai/docs/proxy/docker_image_security
+Wants=network-online.target
+After=network-online.target docker.service
+ConditionPathExists=/etc/litellm-updater.env
+
+[Service]
+Type=oneshot
+# The script reads /etc/litellm-updater.env itself.
+ExecStart=/usr/local/sbin/litellm-update.sh
+# docker and cosign keep caches under $HOME (buildx state, Sigstore TUF root).
+StateDirectory=litellm-updater
+StateDirectoryMode=0700
+Environment=HOME=/var/lib/litellm-updater
+# Long enough for an update and a rollback, each with HEALTH_TIMEOUT.
+TimeoutStartSec=60min
+
+# The script needs the Docker socket, the network, its state directory and the
+# folder of the compose file (install.sh adds a drop-in when that folder is not
+# under /opt/stacks). Access to the Docker socket is still root on this host:
+# the sandbox limits mistakes, not a compromised updater.
+ProtectSystem=strict
+ReadWritePaths=-/opt/stacks
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER
