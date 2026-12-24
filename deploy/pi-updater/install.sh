@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install LiteLLM with verified automatic updates, in one run:
+# Install LiteLLM and Open WebUI with verified automatic updates, in one run:
 #
 #   sudo bash deploy/pi-updater/install.sh
 #
@@ -14,7 +14,9 @@
 #   4. with no stack in --dir yet: makes the secrets, asks for your provider
 #      keys, verifies the newest release and starts it. A stack that is there
 #      already is kept as it is.
-#   5. runs the updater once, then enables its daily timer
+#   5. adds Open WebUI, the chat page: verifies its newest release, makes it a
+#      LiteLLM key with its own budget, and an administrator account
+#   6. runs the updater once, then enables its daily timer
 #
 # Safe to run again, to update the installed scripts: it keeps the stack, the
 # secrets and the settings that are not given again.
@@ -26,6 +28,11 @@
 #   --dir PATH          folder for the stack (default /opt/stacks/litellm)
 #   --lan-ip ADDR       also publish port 4000 on this IPv4 address of the host
 #                       (default: this machine only). New stack only.
+#   --no-webui          LiteLLM only
+#   --webui             add Open WebUI to a stack that runs without it
+#   --webui-lan-ip ADDR also publish Open WebUI, port 3000, on this IPv4 address
+#                       of the host (default: this machine only)
+#   --webui-budget USD  what Open WebUI may spend per 30 days (default 10)
 #   --mode MODE         update (default) or notify: only report a new release
 #   --soak-hours N      install a release only once it is N hours old (default 24)
 #   --update-time HH:MM when the daily check runs (default 06:15)
@@ -54,7 +61,9 @@ LIB=/usr/local/lib/litellm
 REPO_URL=https://github.com/benheise/hardened-litellm
 UNITS=/etc/systemd/system
 
+WEBUI_IMAGE=ghcr.io/benheise/hardened-open-webui
 DIR=/opt/stacks/litellm YES=0 TIMER=1 IMAGE=ghcr.io/benheise/hardened-litellm
+WEBUI="" WEBUI_LAN_IP="" WEBUI_BUDGET=10
 LAN_IP="" MODE="" SOAK="" UPDATE_TIME="" NOTIFY="" PING="" SET_KEY=""
 args=("$@")
 while [ $# -gt 0 ]; do
@@ -62,6 +71,10 @@ while [ $# -gt 0 ]; do
     --set-key) SET_KEY=${2:?--set-key needs a name such as ANTHROPIC_API_KEY}; shift 2 ;;
     --dir) DIR=${2:?--dir needs a value}; shift 2 ;;
     --lan-ip) LAN_IP=${2:?--lan-ip needs an address}; shift 2 ;;
+    --webui) WEBUI=1; shift ;;
+    --no-webui) WEBUI=0; shift ;;
+    --webui-lan-ip) WEBUI_LAN_IP=${2:?--webui-lan-ip needs an address}; shift 2 ;;
+    --webui-budget) WEBUI_BUDGET=${2:?--webui-budget needs an amount}; shift 2 ;;
     --mode) MODE=${2:?--mode needs update or notify}; shift 2 ;;
     --soak-hours) SOAK=${2:?--soak-hours needs a number}; shift 2 ;;
     --update-time) UPDATE_TIME=${2:?--update-time needs HH:MM}; shift 2 ;;
@@ -121,8 +134,11 @@ conf_set() { # KEY VALUE: replace the line, or its commented example, or append
 case "$DIR" in *[[:space:]]*) die "--dir must not contain spaces" ;; /*) ;; *) die "--dir must be an absolute path" ;; esac
 DIR=${DIR%/}
 [ -n "$DIR" ] || die "--dir must not be /"
-[ -z "$LAN_IP" ] || is_ipv4 "$LAN_IP" || die "--lan-ip takes an IPv4 address"
-[ "$LAN_IP" != 0.0.0.0 ] || die "--lan-ip 0.0.0.0 would open LiteLLM on every interface; give the host's LAN address"
+for a in "$LAN_IP" "$WEBUI_LAN_IP"; do
+  [ -z "$a" ] || is_ipv4 "$a" || die "--lan-ip and --webui-lan-ip take an IPv4 address"
+  [ "$a" != 0.0.0.0 ] || die "0.0.0.0 would open the port on every interface; give the host's LAN address"
+done
+[[ "$WEBUI_BUDGET" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "--webui-budget takes an amount in USD, such as 10"
 case "$MODE" in "" | update | notify) ;; *) die "--mode takes update or notify" ;; esac
 [ -z "$SOAK" ] || [[ "$SOAK" =~ ^(0|[1-9][0-9]{0,4})$ ]] || die "--soak-hours takes a whole number of hours"
 [ -z "$UPDATE_TIME" ] || [[ "$UPDATE_TIME" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || die "--update-time takes HH:MM (24-hour)"
@@ -138,7 +154,7 @@ umask 077
 FILE=$DIR/compose.yaml
 SECRETS=$DIR/secrets
 
-# LiteLLM runs as UID 65532 and Postgres as UID 70; each can read only its own.
+# LiteLLM and Open WebUI run as UID 65532 and Postgres as UID 70; each gets only its own folder.
 put_secret() { # FILE OWNER: the value comes on stdin
   local t
   t=$(mktemp "$SECRETS/.new.XXXXXX")
@@ -172,6 +188,27 @@ case "$(uname -m)" in
   x86_64) ARCH=amd64 ;;
   *) die "unsupported CPU '$(uname -m)'. LiteLLM is built for arm64 and amd64 (a 64-bit OS is needed on a Raspberry Pi)." ;;
 esac
+on_this_host() {
+  grep -qxF "$1" <<<"$(ip -4 -o addr show 2>/dev/null | awk '{sub(/\/.*/, "", $4); print $4}')" || die "$1 is not an address of this host."
+}
+port_free() {
+  [ -z "$(ss -Hlnt "sport = :$1" 2>/dev/null || true)" ] || die "port $1 is already in use (sudo ss -lntp 'sport = :$1' shows by what)."
+}
+newest() { # IMAGE TAG-PREFIX: verifies its newest release; sets ver, digest
+  local got
+  ver=$(timeout 60 git ls-remote --tags --refs "$REPO_URL" "$2v*" | sed -n "s|.*refs/tags/$2\(v[0-9]*\.[0-9]*\.[0-9]*-h[0-9]*\)\$|\1|p" | sort -V | tail -1)
+  [ -n "$ver" ] || die "no release of $1 found at $REPO_URL. The first build may still be running: $REPO_URL/actions"
+  got=$("$LIB/verify-image.sh" "$1:$ver") || die "the image was not accepted (see above). It was not started."
+  digest=$(sed -n 's/^digest //p' <<<"$got")
+  ok "$ver: signed by this repository's build workflow on $(date -d "@$(sed -n 's/^signed //p' <<<"$got")" +%F)"
+}
+wait_until_works() { # litellm|webui
+  for _ in $(seq 120); do
+    if "$UPDATER" "--$1" --status >/dev/null 2>&1; then return 0; fi
+    sleep 5
+  done
+  return 1
+}
 SRC=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 for f in deploy/stack.yml deploy/config.yaml scripts/verify-image.sh deploy/pi-updater/litellm-update.sh \
   deploy/pi-updater/litellm-update.service deploy/pi-updater/litellm-update.timer deploy/pi-updater/litellm-updater.env.example; do
@@ -242,15 +279,29 @@ if [ "$NEW" = 1 ]; then
   done
   ! docker volume inspect litellm_db-data >/dev/null 2>&1 ||
     die "the volume litellm_db-data is left from an earlier stack, and new secrets could not open it. Restore that stack's folder $DIR, or delete the volume if you don't need it."
-  busy=$(ss -Hlnt 'sport = :4000' 2>/dev/null || true)
-  [ -z "$busy" ] || die "port 4000 is already in use (sudo ss -lntp 'sport = :4000' shows by what)."
+  port_free 4000
   if [ -n "$LAN_IP" ]; then
-    addrs=$(ip -4 -o addr show 2>/dev/null | awk '{sub(/\/.*/, "", $4); print $4}')
-    grep -qxF "$LAN_IP" <<<"$addrs" || die "$LAN_IP is not an address of this host."
+    on_this_host "$LAN_IP"
     warn "port 4000 on $LAN_IP is plain HTTP: keys and prompts cross your LAN unencrypted, and every device there can reach the sign-in page."
     ask "Publish on $LAN_IP?" || die "nothing was changed. Run this again without --lan-ip."
   fi
 elif [ -n "$LAN_IP" ]; then warn "--lan-ip is ignored: the ports are set in the existing stack."
+fi
+# Open WebUI: part of a new stack unless --no-webui; added to an existing one only with --webui.
+[ -n "$WEBUI" ] || WEBUI=$NEW
+if [ "$WEBUI" = 1 ] && [ "$NEW" = 0 ]; then
+  grep -q '^  open-webui:' "$FILE" || die "$FILE has no open-webui service; copy it from deploy/stack.yml first, with its networks and volume."
+  if grep -q '^COMPOSE_PROFILES=.*webui' "$DIR/.env" 2>/dev/null; then WEBUI=0; ok "keeping Open WebUI as it is"; fi
+fi
+if [ "$WEBUI" = 1 ]; then
+  ! docker inspect open-webui >/dev/null 2>&1 || die "a container named open-webui exists already. Remove or rename it, or use --no-webui."
+  port_free 3000
+  if [ -n "$WEBUI_LAN_IP" ]; then
+    on_this_host "$WEBUI_LAN_IP"
+    warn "port 3000 on $WEBUI_LAN_IP is plain HTTP: passwords and chats cross your LAN unencrypted."
+    ask "Publish on $WEBUI_LAN_IP?" || die "nothing was changed. Run this again without --webui-lan-ip."
+  fi
+elif [ -n "$WEBUI_LAN_IP" ]; then warn "--webui-lan-ip is ignored: Open WebUI is not being added now."
 fi
 
 # ------------------------------------------------------------ scripts, settings
@@ -274,11 +325,7 @@ ok "$UPDATER and $LIB/verify-image.sh"
 # ------------------------------------------------------------------- new stack
 if [ "$NEW" = 1 ]; then
   step "Verifying the newest release"
-  ver=$(timeout 60 git ls-remote --tags --refs "$REPO_URL" 'v*' | sed -n 's|.*refs/tags/\(v[0-9]*\.[0-9]*\.[0-9]*-h[0-9]*\)$|\1|p' | sort -V | tail -1)
-  [ -n "$ver" ] || die "no release found at $REPO_URL. The first build may still be running: $REPO_URL/actions"
-  got=$("$LIB/verify-image.sh" "$IMAGE:$ver") || die "the image was not accepted (see above). No container was started."
-  digest=$(sed -n 's/^digest //p' <<<"$got")
-  ok "$ver: signed by this repository's build workflow on $(date -d "@$(sed -n 's/^signed //p' <<<"$got")" +%F)"
+  newest "$IMAGE" ""
 
   step "Setting up $DIR"
   install -d -m 0755 "$DIR"
@@ -314,13 +361,57 @@ if [ "$NEW" = 1 ]; then
   rm -f "$t"
   docker compose -p litellm -f "$FILE" up -d >/dev/null 2>&1 || die "the containers could not be started: docker compose -p litellm -f $FILE up -d shows why."
   note "waiting for it to work (the first start creates the database; allow a few minutes)"
-  up=0
-  for _ in $(seq 120); do
-    if "$UPDATER" --status >/dev/null 2>&1; then up=1; break; fi
-    sleep 5
-  done
-  [ "$up" = 1 ] || { docker logs --tail 20 litellm 2>&1 | sed 's/^/    /' >&2; die "LiteLLM did not start working within 10 minutes (its last log lines are above). After fixing it, run this again."; }
+  wait_until_works litellm || { docker logs --tail 20 litellm 2>&1 | sed 's/^/    /' >&2; die "LiteLLM did not start working within 10 minutes (its last log lines are above). After fixing it, run this again."; }
   ok "LiteLLM works: database connected, API answers"
+fi
+
+# ------------------------------------------------------------------ Open WebUI
+if [ "$WEBUI" = 1 ]; then
+  step "Adding Open WebUI"
+  newest "$WEBUI_IMAGE" webui-
+  install -d -m 0500 -o 65532 -g 65532 "$SECRETS/webui"
+  put_new() { [ -e "$SECRETS/webui/$1" ] || put_secret "$SECRETS/webui/$1" 65532; }
+  openssl rand -hex 32 | put_new WEBUI_SECRET_KEY
+  echo admin@localhost | put_new WEBUI_ADMIN_EMAIL
+  openssl rand -base64 18 | put_new WEBUI_ADMIN_PASSWORD
+  if [ ! -e "$SECRETS/webui/OPENAI_API_KEY" ]; then
+    # Made inside LiteLLM's container, so that no key is on a command line. An
+    # interrupted run can have left a key of this name, which nobody has.
+    docker exec -i -e BUDGET="$WEBUI_BUDGET" litellm python - <<'PY' | put_secret "$SECRETS/webui/OPENAI_API_KEY" 65532 || die "LiteLLM did not make a key for Open WebUI. Run this again with --webui."
+import json, os, urllib.error, urllib.request
+master = open("/run/secrets/litellm/LITELLM_MASTER_KEY").read().strip()
+def post(path, body):
+    return json.load(urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:4000" + path, json.dumps(body).encode(),
+        {"Authorization": "Bearer " + master, "Content-Type": "application/json"}), timeout=30))
+try:
+    post("/key/delete", {"key_aliases": ["open-webui"]})
+except urllib.error.HTTPError:
+    pass  # there is none
+print(post("/key/generate", {"key_alias": "open-webui", "key_type": "llm_api",
+    "max_budget": float(os.environ["BUDGET"]), "budget_duration": "30d"})["key"])
+PY
+  fi
+  ok "secrets made in $SECRETS/webui; its LiteLLM key may spend $WEBUI_BUDGET USD per 30 days"
+  t=$(mktemp)
+  sed -E "s#^( *image: $WEBUI_IMAGE)@.*#\\1@$digest#" "$FILE" >"$t"
+  origins="http://127.0.0.1:3000;http://localhost:3000"
+  if [ -n "$WEBUI_LAN_IP" ]; then
+    origins="$origins;http://$WEBUI_LAN_IP:3000"
+    # shellcheck disable=SC2016  # the ${...} belongs to compose
+    sed -i 's|^\( *\)# - "${WEBUI_LAN_IP:|\1- "${WEBUI_LAN_IP:|' "$t"
+    # shellcheck disable=SC2016
+    grep -q '^ *- "${WEBUI_LAN_IP:' "$t" || die "$FILE has no LAN port line for Open WebUI to switch on."
+  fi
+  note "downloading it (about 220 MB)"
+  docker pull -q "$WEBUI_IMAGE@$digest" >/dev/null || die "could not download Open WebUI. Run this again with --webui."
+  env=$(grep -vE '^(WEBUI_LAN_IP|WEBUI_ORIGINS|COMPOSE_PROFILES)=' "$DIR/.env" 2>/dev/null || true)
+  cat "$t" >"$FILE"
+  rm -f "$t"
+  # The profile is what switches it on, so it goes last.
+  { printf '%s\n' "$env"; [ -z "$WEBUI_LAN_IP" ] || echo "WEBUI_LAN_IP=$WEBUI_LAN_IP"; echo "WEBUI_ORIGINS=$origins"; echo COMPOSE_PROFILES=webui; } >"$DIR/.env"
+  docker compose -p litellm -f "$FILE" up -d >/dev/null 2>&1 || die "Open WebUI could not be started: docker compose -p litellm -f $FILE up -d shows why."
+  wait_until_works webui || { docker logs --tail 20 open-webui 2>&1 | sed 's/^/    /' >&2; die "Open WebUI did not start working within 10 minutes (its last log lines are above)."; }
+  ok "Open WebUI works, and reaches LiteLLM with its key"
 fi
 
 # ------------------------------------------------------------------- first run
@@ -328,7 +419,7 @@ step "Running the updater once"
 due=$("$UPDATER" --dry-run 2>&1) || { printf '%s\n' "$due" | sed 's/^/    /' >&2; die "the updater's check failed; its message is above. The timer was not changed."; }
 printf '%s\n' "$due" | sed 's/^/    /'
 if [ "$(conf_get MODE)" != notify ] && [[ "$due" == *"verified update available"* ]]; then
-  if ask "Install it now? (LiteLLM restarts; it goes back to the current release if the new one does not work)"; then
+  if ask "Install it now? (it restarts, and goes back to the current release if the new one does not work)"; then
     "$UPDATER" 2>&1 | sed 's/^/    /' || die "the updater did not finish; its message is above. The timer was not changed."
   else note "not now; the daily timer will install it"; fi
 fi
@@ -369,8 +460,13 @@ echo "Done."
 echo "  API:          http://127.0.0.1:4000${LAN_IP:+ and http://$LAN_IP:4000}"
 echo "  Admin page:   the same address with /ui, user \"admin\", password = the master key:"
 echo "                sudo cat $SECRETS/litellm/LITELLM_MASTER_KEY"
+if grep -q '^COMPOSE_PROFILES=.*webui' "$DIR/.env" 2>/dev/null; then
+  echo "  Chat page:    $(sed -n 's/^WEBUI_ORIGINS=//p' "$DIR/.env" | sed 's/;/  /g')"
+  echo "                user \"admin@localhost\", first password:"
+  echo "                sudo cat $SECRETS/webui/WEBUI_ADMIN_PASSWORD   (change it after signing in)"
+fi
 echo "  Save now:     copy the files in $SECRETS to your password manager. The backups"
-echo "                hold the database, not these."
+echo "                hold the data, not these."
 echo "  Settings:     $CONF (mode $(conf_get MODE), releases install once $(conf_get MIN_RELEASE_AGE_HOURS | grep . || echo 24) h old)"
 echo "  Update now:   sudo litellm-update.sh        (--dry-run changes nothing)"
 echo "  Results:      journalctl -u litellm-update.service"

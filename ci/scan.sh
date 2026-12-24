@@ -4,7 +4,7 @@
 #   ci/scan.sh IMAGE OUTDIR
 #
 # Fails on a critical vulnerability that has a fix. Lower ones are listed: most
-# sit in Python packages that LiteLLM pins, so only LiteLLM can move them, and
+# sit in Python packages that upstream pins, so only upstream can move them, and
 # failing here would hold back its fixes for everything else.
 set -euo pipefail
 image=${1:?usage: scan.sh IMAGE OUTDIR} out=${2:?usage: scan.sh IMAGE OUTDIR}

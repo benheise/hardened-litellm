@@ -11,11 +11,13 @@ top=$(mktemp -d)
 trap 'rm -rf "$top"' EXIT
 d() { printf 'sha256:'; printf "$1%.0s" {1..64}; }
 A=$(d a) B=$(d b) C=$(d c) P=$(d d) Q=$(d e)
-img=ghcr.io/benheise/hardened-litellm
+img=ghcr.io/benheise/hardened-litellm web=ghcr.io/benheise/hardened-open-webui
+W=$(d 1) X=$(d 2)
 
 mkdir "$top/bin"
 # State in $T: tags, running, running-db, bad (digests that never work),
-# down (nothing works), nopull, noup, nodump, norestore, pgtag, db, calls.
+# down (nothing works), nopull, noup, nodump, norestore, pgtag, db, calls;
+# with webui also: running-web, web-data.
 cat > "$top/bin/docker" <<'STUB'
 #!/usr/bin/env bash
 echo "$*" >> "$T/calls"
@@ -24,6 +26,15 @@ case "$*" in
   "buildx imagetools inspect postgres:"*Manifest*) echo "{\"digest\":\"$(cat "$T/pgtag")\"}" ;;
   "buildx imagetools inspect postgres"*Image*) echo "{\"linux/arm64\":{\"config\":{\"Env\":[\"PG_MAJOR=$(grep -qF "$(cut -d@ -f2 <<<"$4" | cut -d' ' -f1)" "$T/pg18" 2>/dev/null && echo 18 || echo 17)\"]}}}" ;;
   "inspect litellm-db"*) cat "$T/running-db" ;;
+  "inspect open-webui"*) cat "$T/running-web" ;;
+  compose*"config --services") echo litellm; echo db; [[ ! -e "$T/running-web" ]] || echo open-webui ;;
+  "exec open-webui python -c"*) [[ ! -e "$T/down" ]] && ! grep -qF "$(cut -d@ -f2 "$T/running-web")" "$T/bad" ;;
+  "exec open-webui python /app/data.py backup") cat "$T/web-data" ;;
+  "run "*"data.py check") cat >/dev/null ;;
+  "run "*"data.py backup") cat "$T/web-data" ;;
+  "run "*"data.py restore") [[ ! -e "$T/norestore" ]] && cat > "$T/web-data" ;;
+  "volume ls"*) echo litellm_webui-data ;;
+  compose*"stop open-webui") ;;
   "inspect litellm"*) cat "$T/running" ;;
   "image inspect"*) echo "HARDENED_VERSION=$(sed -n "s/ $(cut -d@ -f2 <<<"$3" | cut -d' ' -f1)\$//p" "$T/versions")" ;;
   "exec litellm python"*) [[ ! -e "$T/down" ]] && ! grep -qF "$(cut -d@ -f2 "$T/running")" "$T/bad" && ! grep -qF "$(cut -d@ -f2 "$T/running-db")" "$T/bad" ;;
@@ -36,17 +47,22 @@ case "$*" in
   pull*) [[ ! -e "$T/nopull" ]] ;;
   compose*"stop litellm" | compose*"up -d db" | logs* | "image rm"*) ;;
   compose*"up -d")
-    new=$(sed -n 's/^ *image: \(ghcr.*\)/\1/p' "$T/compose.yaml") pg=$(sed -n 's/^ *image: \(postgres.*\)/\1/p' "$T/compose.yaml")
+    new=$(sed -n 's/^ *image: \(.*hardened-litellm@.*\)/\1/p' "$T/compose.yaml") pg=$(sed -n 's/^ *image: \(postgres.*\)/\1/p' "$T/compose.yaml")
     [[ -e "$T/noup" ]] && grep -qF "${new#*@}" "$T/noup" && exit 1
     [[ "$new" == "$(cat "$T/running")" ]] || echo "migrated by ${new#*@}" >> "$T/db"
     echo "$new" > "$T/running"; echo "$pg" > "$T/running-db"
+    if [[ -e "$T/running-web" ]]; then
+      web=$(sed -n 's/^ *image: \(.*hardened-open-webui@.*\)/\1/p' "$T/compose.yaml")
+      [[ "$web" == "$(cat "$T/running-web")" ]] || echo "migrated by ${web#*@}" >> "$T/web-data"
+      echo "$web" > "$T/running-web"
+    fi
     [[ ! -e "$T/kill" ]] || { rm "$T/kill"; kill -9 "$PPID"; } ;;
   *) echo "stub docker: unexpected: $*" >&2; exit 99 ;;
 esac
 STUB
 cat > "$top/bin/git" <<'STUB'
 #!/usr/bin/env bash
-while read -r t; do printf '%040d\trefs/tags/%s\n' 0 "$t"; done < "$T/tags"
+while read -r t; do case $t in ${*: -1}) printf '%040d\trefs/tags/%s\n' 0 "$t" ;; esac; done < "$T/tags"
 STUB
 cat > "$top/bin/curl" <<'STUB'
 #!/usr/bin/env bash
@@ -90,7 +106,7 @@ run() { # [VAR=VALUE...] [--flag...]: sets rc and out
 }
 expect() { # RC LITELLM-DIGEST TEXT [POSTGRES-DIGEST]
   local pin pg=${4:-$P}
-  pin=$(sed -n 's/^    image: ghcr.*@//p' "$T/compose.yaml")
+  pin=$(sed -n 's/^    image: .*hardened-litellm@//p' "$T/compose.yaml")
   if [[ "$rc" == "$1" && "$pin" == "$2" && "$(cut -d@ -f2 "$T/running")" == "$2" && "$(cut -d@ -f2 "$T/running-db")" == "$pg" && "$out" == *"$3"* ]]; then
     echo "ok    $name"
   else
@@ -119,7 +135,7 @@ run --rollback --yes; expect 1 "$A" "no earlier release"
 
 start "young release is passed over for the one before it"; newer 5; run; expect 0 "$B" "v1.2.0-h1 is verified, but only 5 h old"
 run MIN_RELEASE_AGE_HOURS=0; expect 0 "$C" "updated LiteLLM to v1.2.0-h1"
-start "only a young release: waits"; echo 5 > "$T/age-v1.1.0-h1"; run; expect 0 "$A" "up to date: v1.0.0-h1"
+start "only a young release: waits"; echo 5 > "$T/age-v1.1.0-h1"; run; expect 0 "$A" "up to date: LiteLLM v1.0.0-h1"
 start "bad signature stops the run"; newer 80; echo v1.2.0-h1 > "$T/unsigned"; run; expect 1 "$A" "verification FAILED"
 claim "pings the failure" grep -q '^http://ping/fail' "$T/http"
 start "running image that fails verification is reported"; echo v1.0.0-h1 > "$T/unsigned"; run; expect 1 "$A" "does not pass verification"
@@ -129,7 +145,7 @@ claim "$name" absent -E 'verify .*:(v0.9.0-h1|v1.1.0-rc.1|nightly|v1.0.0-h1)' "$
 start "v1.10.0-h1 is newer than v1.9.0-h1"; printf 'v1.9.0-h1\nv1.10.0-h1\n' >> "$T/tags"; printf 'v1.9.0-h1 %s\nv1.10.0-h1 %s\n' "$Q" "$C" >> "$T/versions"; echo 90 | tee "$T/age-v1.9.0-h1" > "$T/age-v1.10.0-h1"; run; expect 0 "$C" "updated LiteLLM to v1.10.0-h1"
 start "signed in the future is refused"; echo -48 > "$T/age-v1.1.0-h1"; run; expect 1 "$A" "in the future"
 
-start "dry run changes nothing"; run --dry-run; expect 0 "$A" "verified update available: v1.0.0-h1 -> v1.1.0-h1"
+start "dry run changes nothing"; run --dry-run; expect 0 "$A" "verified update available: LiteLLM v1.0.0-h1 -> v1.1.0-h1"
 claim "and stays silent" test ! -s "$T/http"
 start "notify mode only reports"; run MODE=notify; expect 0 "$A" "verified update available"; run MODE=notify
 claim "and reports once per release" test "$(grep -c '^http://notify' "$T/http")" = 1
@@ -142,7 +158,7 @@ start "broken LiteLLM is not updated"; echo "$A" > "$T/bad"; run; expect 1 "$A" 
 start "refused deployment is rolled back"; echo "$B" > "$T/noup"; run; expect 1 "$A" "could not be deployed"
 start "failed restore stops loudly"; echo "$B" > "$T/bad"; touch "$T/norestore"; run
 claim "$name" grep -q "could not be restored" <<<"$out"
-start "no backup, no update"; touch "$T/nodump"; run; expect 1 "$A" "could not save the database"
+start "no backup, no update"; touch "$T/nodump"; run; expect 1 "$A" "could not save the data"
 start "failed pull changes nothing"; touch "$T/nopull"; run; expect 1 "$A" "cannot pull"
 start "full disk stops the update"; run MIN_FREE_GB=999999; expect 1 "$A" "GB free"
 
@@ -170,6 +186,36 @@ start "keeps the newest backups"; for _ in 1 2 3 4; do run --backup; /bin/sleep 
 claim "$name" test "$(find "$T/state/backups" -name '*.dump' | wc -l)" = 2
 start "a second run at the same time does nothing"; mkdir -p "$T/state"
 exec 8>"$T/state/lock"; flock 8; run; expect 0 "$A" "another run is in progress"; exec 8>&-
+
+with_webui() { # also runs Open WebUI v0.1.0-h1, and v0.2.0-h1 is published
+  printf '  open-webui:\n    image: %s@%s\n' "$web" "$W" >> "$T/compose.yaml"
+  echo "$web@$W" > "$T/running-web"; echo "original chats" > "$T/web-data"
+  printf 'webui-v0.1.0-h1\nwebui-v0.2.0-h1\n' >> "$T/tags"
+  printf 'v0.1.0-h1 %s\nv0.2.0-h1 %s\n' "$W" "$X" >> "$T/versions"
+  echo 200 > "$T/age-v0.1.0-h1"; echo 100 > "$T/age-v0.2.0-h1"
+}
+web_is() { claim "$2" test "$(cut -d@ -f2 "$T/running-web") $(sed -n 's/^    image: .*open-webui@//p' "$T/compose.yaml")" = "$1 $1"; }
+start "Open WebUI: one run updates both"; with_webui; run; expect 0 "$B" "updated Open WebUI to v0.2.0-h1 (was v0.1.0-h1)"
+web_is "$X" "Open WebUI runs the new release"
+claim "saved its data first" grep -qx "original chats" "$T"/state/webui/backups/v0.1.0-*.tar.gz
+claim "one ping for the two" test "$(grep -c '^http://ping |' "$T/http")" = 1
+run --webui --rollback --yes; expect 0 "$B" "went back to Open WebUI v0.1.0-h1"
+web_is "$W" "only Open WebUI went back"
+claim "with its data" grep -qx "original chats" "$T/web-data"
+claim "and without the later data" absent "migrated by $X" "$T/web-data"
+start "Open WebUI: a failed release is rolled back, and LiteLLM's stays"; with_webui; echo "$X" > "$T/bad"; run; expect 1 "$B" "Open WebUI v0.2.0-h1 did not work"
+web_is "$W" "Open WebUI is back"
+claim "its data was restored" absent "migrated by $X" "$T/web-data"
+claim "pings the failure once" test "$(grep -c '^http://ping' "$T/http")" = 1
+start "Open WebUI: updated although LiteLLM's update failed"; with_webui; echo "$B" > "$T/bad"; run; expect 1 "$A" "went back to $A, which works"
+web_is "$X" "Open WebUI was updated"
+start "Open WebUI: failed restore stops loudly"; with_webui; echo "$X" > "$T/bad"; touch "$T/norestore"; run --webui
+claim "$name" grep -q "Open WebUI is stopped" <<<"$out"
+start "Open WebUI: killed after the switch, next run finishes"; with_webui; run --litellm; touch "$T/kill"; run --webui
+run; expect 0 "$B" "cut short before its checks"
+web_is "$X" "and Open WebUI is updated"
+start "Open WebUI: dry run and status cover both"; with_webui; run --dry-run; expect 0 "$A" "verified update available: Open WebUI v0.1.0-h1 -> v0.2.0-h1"
+run --status; claim "status names both" test "$(grep -c 'it works' <<<"$out")" = 2
 
 if (( failed )); then echo "test-updater.sh: $failed failed"; exit 1; fi
 echo "test-updater.sh: all passed"

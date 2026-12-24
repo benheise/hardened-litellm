@@ -6,7 +6,7 @@ name: build
 on:
   push:
     branches: ["**"]
-    paths-ignore: ["**.md"]
+    paths-ignore: ["**.md", "webui/**", "ci/*webui*", ".github/workflows/webui.yml"]
   schedule:
     - cron: "17 9 * * *"
   workflow_dispatch:

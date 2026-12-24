@@ -4,8 +4,9 @@
 #   scripts/verify-image.sh IMAGE:TAG | IMAGE@sha256:DIGEST
 #
 # IMAGE is one of
-#   ghcr.io/benheise/hardened-litellm   this repository's image (the updater)
-#   ghcr.io/berriai/litellm             LiteLLM's own image, which this one is
+#   ghcr.io/benheise/hardened-litellm   this repository's images (the updater)
+#   ghcr.io/benheise/hardened-open-webui
+#   ghcr.io/berriai/litellm             LiteLLM's own image, which the first is
 #   docker.io/litellm/litellm           built from (CI)
 #
 # Checks that the multi-platform index
@@ -26,7 +27,7 @@
 # Prints on success (stdout):  digest sha256:...
 #                              version v...
 #                              signed EPOCH     (when it was signed; for this
-#                                               repository's image, scanned)
+#                                               repository's images, scanned)
 # Exit status: 0 verified, 1 refused, 2 usage or missing tool, 3 no such image.
 #
 #   COSIGN_TRUSTED_ROOT  a Sigstore trusted_root.json, for a host that cannot
@@ -36,7 +37,6 @@
 set -euo pipefail
 
 ISSUER=https://token.actions.githubusercontent.com
-OWN=ghcr.io/benheise/hardened-litellm
 # LiteLLM v1.107.0 of 2026-10-21, docs.litellm.ai/blog/security-incident-oct-21-2026
 BAD_DIGESTS="sha256:1bbcb1443bc962e45f5aad53fe3d2c30600e0379715fb6c664cdd3ac126c339e"
 
@@ -60,9 +60,12 @@ case "$ref" in
     ;;
 esac
 [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || refuse "could not resolve it to a digest"
+own=0
 case "$image" in
-  "$OWN")
-    IDENTITY=https://github.com/benheise/hardened-litellm/.github/workflows/build.yml@refs/heads/main
+  ghcr.io/benheise/hardened-litellm | ghcr.io/benheise/hardened-open-webui)
+    workflow=build.yml own=1
+    [[ "$image" != */hardened-open-webui ]] || workflow=webui.yml
+    IDENTITY=https://github.com/benheise/hardened-litellm/.github/workflows/$workflow@refs/heads/main
     name=HARDENED_VERSION pattern='^v[0-9]+\.[0-9]+\.[0-9]+-h[0-9]+$' ;;
   ghcr.io/berriai/litellm | docker.io/litellm/litellm)
     IDENTITY=https://github.com/BerriAI/project-releaser/.github/workflows/release.yml@refs/heads/main
@@ -76,7 +79,7 @@ trust=(--certificate-identity "$IDENTITY" --certificate-oidc-issuer "$ISSUER")
 err=$(mktemp)
 trap 'rm -f "$err"' EXIT
 sigs=$(cosign verify "${trust[@]}" --output json "$image@$digest" 2>"$err") || { cat "$err" >&2; refuse "no valid signature from $IDENTITY"; }
-if [[ "$image" == "$OWN" ]]; then
+if (( own )); then
   # cosign's newer signature format doesn't show the time here. The build signs
   # a scan report for each platform, with the time of the scan.
   signed=""
