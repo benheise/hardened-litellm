@@ -13,7 +13,7 @@ LiteLLM's own image is already built on Chainguard's Wolfi and runs as a non-roo
 | Wolfi packages | 58 | 43 |
 | Python packages | 263 | 206 |
 | Size, unpacked / compressed (amd64) | 3.8 GB / 843 MB | 2.0 GB / 462 MB |
-| Known vulnerabilities (Trivy, 2026-12-24) | 8 high, 12 medium | @@B |
+| Known vulnerabilities (Trivy, 2026-12-24) | 8 high, 12 medium | none |
 | Application files | writable by the process | owned by root |
 
 Python and Node.js stay, because LiteLLM and its database migrations run on them. So "no shell" makes an attacker's work harder; it doesn't stop one who can run Python.
@@ -24,11 +24,18 @@ GitHub Actions checks daily. It builds when a stable LiteLLM release that is at 
 
 ## The Open WebUI image
 
-An unofficial build, not made or endorsed by Open WebUI Inc. Open WebUI's own image runs as root on Debian with a shell, pip and curl, and it isn't signed, so there is nothing to verify it against. This one is built from the source of a release instead, named by its commit, with every npm and Python package checked against the hashes in Open WebUI's lock files. The result goes onto Google's distroless base, whose signature is verified first: no shell, no package manager, no root.
+An unofficial build, not made or endorsed by Open WebUI Inc. Open WebUI's own image runs as root on Debian with a shell, pip and curl, and it isn't signed, so there is nothing to verify it against. This one is built from the source of a release instead, named by its commit, with every npm and Python package checked against the hashes in Open WebUI's lock files. The result goes into an empty image with only the Wolfi (Chainguard) packages it needs, the same base as LiteLLM's, whose signature is verified first: no shell, no package manager, no root.
+
+| Known vulnerabilities (Trivy, 2026-12-24) | High | Medium |
+|---|---|---|
+| Open WebUI's slim image | 81 | 169 |
+| This image | 2 | 2 |
+
+All four are in two Python packages, cryptography and Pillow, whose versions Open WebUI pins, so its next releases have to move them.
 
 For v0.14.3, all 5,100 files of the web page and all of the server's code came out identical to those in Open WebUI's own image.
 
-It is the *slim* variant, which fits a Pi: about 250 MB of memory when idle, and a 214 MB download. It leaves out what runs on the machine itself: local embedding and speech models, readers for PDF and Word files, and document search. Text files can be attached and go to the model whole.
+It is the *slim* variant, which fits a Pi: about 250 MB of memory when idle, and a download of a bit over 200 MB. It leaves out what runs on the machine itself: local embedding and speech models, readers for PDF and Word files, and document search. Text files can be attached and go to the model whole.
 
 Its version looks like `v0.14.3-h3`, and its git tag has `webui-` in front. It is built, tested, scanned and signed by its own workflow under the same rules as LiteLLM's: 72 hours after a release at the earliest, and at least weekly. If a release tag that was built here before is moved to another commit, nothing is built.
 
@@ -172,7 +179,7 @@ Every LiteLLM build runs `ci/smoke-test.sh` on amd64 and arm64 machines: a new d
 
 Every Open WebUI build runs `ci/smoke-test-webui.sh` on both, with a stand-in for LiteLLM: sign-in, no sign-up, a chat, no way to the internet or the database, no secrets in `docker inspect` or the logs, backup and restore, and no shell in the image.
 
-The whole stack was also installed with `install.sh` in an amd64 sandbox, from a private registry and with a stand-in for the signature check: a chat in a real browser through LiteLLM, an update of Open WebUI, and a release made to damage its data and hang, which was rolled back with the data intact.
+The whole stack was also installed with `install.sh` in an amd64 sandbox, with an earlier Open WebUI image that had the same application on a Debian base, from a private registry and with a stand-in for the signature check: a chat in a real browser through LiteLLM, an update of Open WebUI, and a release made to damage its data and hang, which was rolled back with the data intact.
 
 Before the LiteLLM image was rebuilt, the installer and updater were also run with LiteLLM's own images in an amd64 sandbox: an update killed halfway, a release made to crash at start, `--rollback`, and Postgres 17.11 to 17.12.
 
