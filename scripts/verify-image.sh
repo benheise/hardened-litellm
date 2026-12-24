@@ -6,6 +6,7 @@
 # IMAGE is one of
 #   ghcr.io/benheise/hardened-litellm   this repository's images (the updater)
 #   ghcr.io/benheise/hardened-open-webui
+#   ghcr.io/benheise/hardened-egress
 #   ghcr.io/berriai/litellm             LiteLLM's own image, which the first is
 #   docker.io/litellm/litellm           built from (CI)
 #
@@ -62,9 +63,10 @@ esac
 [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || refuse "could not resolve it to a digest"
 own=0
 case "$image" in
-  ghcr.io/benheise/hardened-litellm | ghcr.io/benheise/hardened-open-webui)
+  ghcr.io/benheise/hardened-litellm | ghcr.io/benheise/hardened-open-webui | ghcr.io/benheise/hardened-egress)
     workflow=build.yml own=1
     [[ "$image" != */hardened-open-webui ]] || workflow=webui.yml
+    [[ "$image" != */hardened-egress ]] || workflow=egress.yml
     IDENTITY=https://github.com/benheise/hardened-litellm/.github/workflows/$workflow@refs/heads/main
     name=HARDENED_VERSION pattern='^v[0-9]+\.[0-9]+\.[0-9]+-h[0-9]+$' ;;
   ghcr.io/berriai/litellm | docker.io/litellm/litellm)

@@ -1,6 +1,6 @@
 # hardened-litellm
 
-Hardened [LiteLLM](https://docs.litellm.ai) and [Open WebUI](https://docs.openwebui.com) images and a stack that runs them on a Raspberry Pi 5 (arm64) or amd64, with a daily updater that verifies each release before it installs it and goes back if it doesn't work. LiteLLM is the gateway to the model providers; Open WebUI is the chat page in front of it, and optional. It follows the layout and update rules of `torproxy-hardened` and `pihole-hardened`.
+Hardened [LiteLLM](https://docs.litellm.ai) and [Open WebUI](https://docs.openwebui.com) images and a stack that runs them on a Raspberry Pi 5 (arm64) or amd64, with a daily updater that verifies each release before it installs it and goes back if it doesn't work. LiteLLM is the gateway to the model providers; Open WebUI is the chat page in front of it, and optional. A small proxy lets LiteLLM connect to your providers and nowhere else. It follows the layout and update rules of `torproxy-hardened` and `pihole-hardened`.
 
 ## The LiteLLM image
 
@@ -35,11 +35,21 @@ All four are in two Python packages, cryptography and Pillow, whose versions Ope
 
 For v0.14.3, all 5,100 files of the web page and all of the server's code came out identical to those in Open WebUI's own image.
 
-It is the *slim* variant, which fits a Pi: about 250 MB of memory when idle, and a 220 MB download. It leaves out what runs on the machine itself: local embedding and speech models, readers for PDF and Word files, and document search. Text files can be attached and go to the model whole.
+It is the *slim* variant, which fits a Pi: about 250 MB of memory when idle, and a download of a bit over 200 MB. It leaves out what runs on the machine itself: local embedding and speech models, readers for PDF and Word files, and document search. Text files can be attached and go to the model whole.
 
 Its version looks like `v0.14.3-h3`, and its git tag has `webui-` in front. It is built, tested, scanned and signed by its own workflow under the same rules as LiteLLM's: 72 hours after a release at the earliest, and at least weekly. If a release tag that was built here before is moved to another commit, nothing is built.
 
 Open WebUI has its [own licence](https://github.com/open-webui/open-webui/blob/main/LICENSE): its name and logo must stay unless at most 50 people use it. They are unchanged here, and the licence files are in the image.
+
+## The egress proxy
+
+LiteLLM holds your provider keys, so a break-in or a bad release could send them anywhere. Here it has no route out, neither to the internet nor to your network or the Pi itself. Its only way is this proxy, which connects to the hosts in `egress-allow.txt` and refuses the rest. The proxy also publishes port 4000 for it.
+
+- It decrypts nothing, but it reads the name in each TLS handshake. That has to be the listed host too. Otherwise the proxy could be used to reach other sites that share an address with it, which many do at Cloudflare or Fastly.
+- It is one Go program (`egress/main.go`, about 300 lines) that uses only Go's standard library. The image holds that one file, 10 MB, and uses about 3 MB of memory.
+- It is written for this repository instead of using Squid, because checking the handshake with Squid takes a special build and its certificate machinery, and Squid is much more code to keep patched.
+
+Its git tags look like `egress-v1.0.0-h2`. Its own workflow builds it with Chainguard's Go, whose signature is verified first, and rebuilds it weekly.
 
 ## Install
 
@@ -87,9 +97,23 @@ Off by default, each with its line in `compose.yaml`: Tools and Functions (Pytho
 
 The model list shows every model LiteLLM knows for the providers in `config.yaml`, which is over 300. To shorten it, replace a wildcard such as `anthropic/*` in `config.yaml` with the models you use, or limit the key `open-webui` to them on LiteLLM's admin page.
 
+### Allowed hosts
+
+`/opt/stacks/litellm/egress-allow.txt` lists where LiteLLM may connect: Anthropic, OpenAI, Gemini, and GitHub's file server for the price list. Remove the providers you don't use. After a change:
+
+```sh
+cd /opt/stacks/litellm && sudo docker compose restart egress
+```
+
+`sudo docker logs litellm-egress` shows each refused connection as `denied`. A model server at home needs an entry such as `http://192.168.1.50:11434`.
+
+### Keys in prompts
+
+LiteLLM replaces keys that slip into a prompt, for example in a pasted log, with `[ANTHROPIC_API_KEY_REDACTED]` or the like before the request leaves the Pi. It knows the formats of Anthropic, OpenAI, Gemini, GitHub (`ghp_` and `ghs_` tokens), AWS access key IDs and Slack. It doesn't recognise other keys, passwords or AWS secret keys. The list is under `guardrails` in `config.yaml`.
+
 ### Provider keys
 
-Each key is one file in `secrets/litellm/`, named after its variable. For a provider other than Anthropic, OpenAI and Gemini, store its key with `--set-key` and add an entry to `config.yaml`.
+Each key is one file in `secrets/litellm/`, named after its variable. For a provider other than Anthropic, OpenAI and Gemini, store its key with `--set-key`, add an entry to `config.yaml`, and add its address to `egress-allow.txt`.
 
 ### Budgets
 
@@ -104,6 +128,7 @@ Only the Pi itself can connect by default. At install time, `--webui-lan-ip 192.
 - **Images:** pinned by digest. The build accepts LiteLLM's image, and the Pi accepts the ones from here, only with a signature from the right release workflow and when it was built as the release its tag names.
 - **Containers:** all run as unprivileged users with a read-only filesystem, no capabilities, `no-new-privileges`, and memory, CPU, process and log limits.
 - **Secrets:** in files that only the container's user can read. They don't appear in `docker inspect`, `compose.yaml` or `.env`.
+- **LiteLLM's network:** no route out except the egress proxy, to the hosts you list. It can't resolve other names either. With Docker older than 28 it can still reach services on the Pi itself; the installer warns about that.
 - **Database:** on a network with no route out and no published port. Only LiteLLM can reach it.
 - **Open WebUI:** it reaches LiteLLM and nothing else: not the database, and not the internet. It has a LiteLLM key that can only make model requests, within its own budget, never the master key or a provider key. Its pages can't load anything from other sites, so an answer can't carry your chat away in the address of an image. Who did what is in `docker logs open-webui`, without contents.
 - **LiteLLM:** models come from `config.yaml` only, prompts and answers are not stored, spend records are deleted after 90 days, telemetry and the public API browser are off.
@@ -112,12 +137,12 @@ Only the Pi itself can connect by default. At install time, `--webui-lan-ip 192.
 
 The timer runs daily at about 06:15, after the Pi-hole and Tor proxy updates.
 
-It does LiteLLM first, then Open WebUI, each by the steps below. If one fails, the other is still updated.
+It does the egress proxy, then LiteLLM, then Open WebUI, each by the steps below. If one fails, the others are still updated.
 
 1. It looks for releases with a higher version number than the running one. It never moves to a lower one by itself.
 2. It takes the newest that verifies and was signed at least 24 hours ago. The build has already waited 72 hours after upstream's release. One that is too young is passed over for the one before it. If a release fails verification, the run stops and reports.
 3. It checks that the running release works, downloads the image and saves the data: LiteLLM's database, or Open WebUI's accounts, chats and uploads.
-4. It switches, then checks that the new release runs, reaches its database and answers an authenticated request; for Open WebUI, that LiteLLM accepts its key.
+4. It switches, then checks that the new release runs, reaches its database and answers an authenticated request; for Open WebUI, that LiteLLM accepts its key; for the proxy, that it passes requests on to LiteLLM and refuses a host that isn't listed.
 5. If that fails, it puts back the old release **and the saved data**, because a new release changes the database layout. The failed release is not tried again on this host.
 
 A run cut short by a power loss is finished by the next one. Postgres is not updated automatically: Docker's official images have no signature this script could check, so it tells you when a newer build exists.
@@ -127,17 +152,25 @@ Set `NOTIFY_URL` (an ntfy topic, for example). Without it, failures only reach t
 ## What this does not protect against
 
 - **A poisoned release that is validly signed.** The malicious v1.107.0 of 2026-10-21 had a valid signature from the key used then. The waiting time (72 hours before a build, 24 before an update) is the defence, and it only helps if someone notices in time. Use `MODE=notify` if you want to approve each release yourself.
-- **This repository.** The Pi installs what `build.yml` and `webui.yml` on `main` sign. Anyone who can push to `main` can publish an image, so protect the branch and your GitHub account.
-- **LiteLLM itself.** It has to hold your provider keys and reach the internet, so a compromised LiteLLM can leak them. Use keys made for this Pi, with low limits.
+- **This repository.** The Pi installs what `build.yml`, `webui.yml` and `egress.yml` on `main` sign. Anyone who can push to `main` can publish an image, so protect the branch and your GitHub account.
+- **A compromised LiteLLM, completely.** It has to hold your provider keys and reach the providers. The proxy keeps it from sending the keys to just any server, but not from misusing them there, or from sending data to an attacker's own account at an allowed provider. Use keys made for this Pi, with low limits.
 - **Open WebUI's source.** It is taken as published. Neither its tags nor its images are signed, so the waiting time and the review by its other users are all there is.
 - **Your own network, from Open WebUI.** Its answers from the internet are blocked, but it can still open connections to services on the Pi itself, such as Pi-hole's admin page.
 - **Someone with root or Docker access on the Pi.** They can read everything.
 
 ## Raspberry Pi notes
 
-- **Memory:** about 0.9 GB for LiteLLM, 250 MB for Open WebUI and 60 MB for Postgres when idle, measured on amd64. The limits are 2 GB, 1 GB and 512 MB.
+- **Memory:** about 0.9 GB for LiteLLM, 250 MB for Open WebUI, 60 MB for Postgres and 3 MB for the proxy when idle, measured on amd64. The limits are 2 GB, 1 GB, 512 MB and 64 MB.
 - **Memory limits can be off.** Raspberry Pi OS can boot with the kernel's memory controller disabled, and Docker then ignores the limits. The installer checks and tells you what to add to `/boot/firmware/cmdline.txt`.
 - **16 KB memory pages:** the Pi 5's default kernel uses them, and some programs built for 4 KB pages don't start. The 308 native files checked in LiteLLM's arm64 v1.114.2 image are aligned for 16 KB, but it hasn't been started on one. If LiteLLM stops with "Unsupported system page size", add `kernel=kernel8.img` to `/boot/firmware/config.txt` and reboot.
+
+## Adding the egress proxy to an existing stack
+
+```sh
+git pull && sudo bash deploy/pi-updater/install.sh --egress
+```
+
+This replaces `compose.yaml` with the current one, keeping the releases, your LAN addresses, `.env` and all data, and adds the key filter to `config.yaml`. LiteLLM and Open WebUI are down for a minute or two. If they don't work afterwards, the old setup is put back. The old files stay in `/opt/stacks/litellm/before-egress`. If other stacks use the network `litellm`, stop them first. That network has no way out any more, so a container there that needs the internet needs a network of its own as well.
 
 ## Moving from the first version
 
@@ -147,7 +180,7 @@ The first version of this setup ran LiteLLM's own image. To keep its database an
 2. change the `image:` line of `litellm` to `ghcr.io/benheise/hardened-litellm@sha256:...`, with the digest that `scripts/verify-image.sh ghcr.io/benheise/hardened-litellm:<newest tag>` prints;
 3. delete `/etc/litellm-updater.env`, run `sudo docker compose up -d` in that folder, then the installer.
 
-To add Open WebUI to that stack, copy the service `open-webui`, the networks `litellm-webui` and `webui`, the volume `webui-data`, and LiteLLM's line `- litellm-webui` from `deploy/stack.yml`, then run the installer with `--webui`.
+Then run the installer with `--egress`, as above, and with `--webui` to add Open WebUI.
 
 ## Restoring by hand
 
@@ -175,12 +208,16 @@ sudo docker compose up -d
 
 ## Tested
 
-Every LiteLLM build runs `ci/smoke-test.sh` on amd64 and arm64 machines: a new database, authentication, virtual keys, a budget that runs out, requests in the OpenAI and Anthropic formats (with a stand-in answer), admin sign-in, no secrets in `docker inspect` or the logs, and no shell in the image. `ci/test-updater.sh` covers updates, refusals, rollbacks and interrupted runs against a stand-in for Docker.
+Every LiteLLM build runs `ci/smoke-test.sh` on amd64 and arm64 machines: a new database, authentication, virtual keys, a budget that runs out, requests in the OpenAI and Anthropic formats (with a stand-in answer), keys in prompts replaced, no way out but the proxy and only to listed hosts, admin sign-in, no secrets in `docker inspect` or the logs, and no shell in the image. `ci/test-updater.sh` covers updates, refusals, rollbacks and interrupted runs against a stand-in for Docker.
 
 Every Open WebUI build runs `ci/smoke-test-webui.sh` on both, with a stand-in for LiteLLM: sign-in, no sign-up, a chat, no way to the internet or the database, no secrets in `docker inspect` or the logs, backup and restore, and no shell in the image.
+
+Every build of the proxy runs the tests in `egress/main_test.go` and `ci/smoke-test-egress.sh` on both: the listed providers answer through it, and other hosts, and other names behind a listed host, are refused.
+
+In an amd64 sandbox, `install.sh --egress` was run on a stack without Open WebUI, with a stand-in for the signature check: an upgrade that kept the database, a failed one that went back, an update of the proxy, and a broken proxy release that was rolled back.
 
 The whole stack was also installed with `install.sh` in an amd64 sandbox, with an earlier Open WebUI image that had the same application on a Debian base, from a private registry and with a stand-in for the signature check: a chat in a real browser through LiteLLM, an update of Open WebUI, and a release made to damage its data and hang, which was rolled back with the data intact.
 
 Before the LiteLLM image was rebuilt, the installer and updater were also run with LiteLLM's own images in an amd64 sandbox: an update killed halfway, a release made to crash at start, `--rollback`, and Postgres 17.11 to 17.12.
 
-**Not tested:** a real Pi; the systemd timer (checked with `systemd-analyze verify` only); a real provider request; notifications to a real endpoint. The signatures of the published images are checked by the workflow that publishes them, with the same script that runs on the Pi.
+**Not tested:** a real Pi; the systemd timer (checked with `systemd-analyze verify` only); a real provider request; notifications to a real endpoint; the signature check of the first published images, which can only run after they exist.

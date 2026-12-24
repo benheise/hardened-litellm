@@ -6,7 +6,7 @@ name: build
 on:
   push:
     branches: ["**"]
-    paths-ignore: ["**.md", "webui/**", "ci/*webui*", ".github/workflows/webui.yml"]
+    paths-ignore: ["**.md", "webui/**", "ci/*webui*", ".github/workflows/webui.yml", "ci/*egress*", ".github/workflows/egress.yml"]
   schedule:
     - cron: "17 9 * * *"
   workflow_dispatch:
@@ -94,7 +94,9 @@ jobs:
           docker build --progress plain --build-arg "UPSTREAM=$UPSTREAM" --build-arg WOLFI_UPGRADE=1 \
             --build-arg "LITELLM_RELEASE_TAG=$RELEASE" --build-arg "HARDENED_VERSION=$VERSION" -t litellm-ci:test .
       - name: Smoke test
-        run: ci/smoke-test.sh litellm-ci:test
+        run: |
+          docker build -q -t egress-ci:test egress
+          ci/smoke-test.sh litellm-ci:test egress-ci:test
       - name: Scan and write the SBOM
         run: ci/scan.sh litellm-ci:test scan
       - name: Push the tested image

@@ -3,8 +3,8 @@
 #
 # deploy/pi-updater/install.sh sets all of this up: it saves this file as
 # /opt/stacks/litellm/compose.yaml, makes the secrets, and installs the updater
-# that moves the LiteLLM and Open WebUI digests below to the newest verified
-# releases.
+# that moves the LiteLLM, Open WebUI and egress digests below to the newest
+# verified releases.
 #
 # Never switch an image to a tag such as :latest so that a manager can
 # "auto-update" it: nothing would check a signature, and a tag can be moved.
@@ -47,6 +47,9 @@ services:
       LITELLM_TELEMETRY_DISABLED: "true"
       LITELLM_MIGRATION_DIR: /tmp/litellm-migrations   # the root filesystem is read-only
       STORE_MODEL_IN_DB: "False"          # models come from config.yaml only, not from the admin UI
+      HTTPS_PROXY: http://egress:3128
+      HTTP_PROXY: http://egress:3128      # for a model server at home
+      NO_PROXY: localhost,127.0.0.1
       NO_DOCS: "True"                     # no public API browser
       NO_REDOC: "True"
       NO_OPENAPI: "True"
@@ -55,20 +58,17 @@ services:
       - ./config.yaml:/etc/litellm/config.yaml:ro
       # Read by image/start.py. One file per variable, named after it: LITELLM_MASTER_KEY, ANTHROPIC_API_KEY...
       - ./secrets/litellm:/run/secrets/litellm:ro
-    ports:
-      # Explicit IPv4 addresses only: a bare "4000:4000" listens on every
-      # interface, IPv6 included, and Docker's published ports bypass ufw.
-      - "127.0.0.1:4000:4000"
-      # LAN clients: set LITELLM_LAN_IP in .env to this host's LAN address and
-      # uncomment (install.sh --lan-ip does both). This is plain HTTP, so keys
-      # and prompts cross the LAN unencrypted (README, "Reaching it").
-      # - "${LITELLM_LAN_IP:?set LITELLM_LAN_IP to this host's LAN IPv4 address}:4000:4000"
+    # None of these has a way out. Requests to the providers go through egress,
+    # which also publishes port 4000 for it.
     networks:
       - litellm-internal
       - litellm-webui
+      - litellm-egress
       - litellm
     depends_on:
       db:
+        condition: service_healthy
+      egress:
         condition: service_healthy
     healthcheck:
       # Answers 503 when the database is gone.
@@ -84,6 +84,48 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+
+  egress:
+    # LiteLLM's only way in and out (egress/main.go). Outward it connects only
+    # to the hosts in egress-allow.txt, so a LiteLLM that was broken into, or a
+    # bad release of it, can't send your keys to just any server.
+    # This repository's image; install.sh and the updater set the digest.
+    image: ghcr.io/benheise/hardened-egress@REPLACE_WITH_DIGEST
+    container_name: litellm-egress
+    restart: unless-stopped
+    command: ["-forward", ":4000=litellm:4000"]
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: 64m
+    memswap_limit: 64m
+    cpus: 1
+    environment:
+      GOMEMLIMIT: 48MiB
+    volumes:
+      - ./egress-allow.txt:/etc/egress/allow.txt:ro
+    ports:
+      # Explicit IPv4 addresses only: a bare "4000:4000" listens on every
+      # interface, IPv6 included, and Docker's published ports bypass ufw.
+      - "127.0.0.1:4000:4000"
+      # LAN clients: set LITELLM_LAN_IP in .env to this host's LAN address and
+      # uncomment (install.sh --lan-ip does both). This is plain HTTP, so keys
+      # and prompts cross the LAN unencrypted (README, "Reaching it").
+      # - "${LITELLM_LAN_IP:?set LITELLM_LAN_IP to this host's LAN IPv4 address}:4000:4000"
+    networks:
+      - litellm-egress
+      - egress
+    healthcheck:
+      test: ["CMD", "/egress", "-check"]
+      interval: 30s
+      timeout: 6s
+      retries: 3
+      start_period: 30s
+      start_interval: 1s
+    logging: *logging
 
   db:
     # postgres:17-alpine (17.12). Docker's official images have no cosign
@@ -214,11 +256,25 @@ services:
 networks:
   litellm-internal:
     name: litellm-internal
+    # No route out. "isolated" also keeps containers from reaching services on
+    # the Pi itself, such as Pi-hole, whose DNS would be a way out. It needs
+    # Docker 28; for an older one, install.sh puts "nat" in .env.
     internal: true
+    driver_opts: &isolated
+      com.docker.network.bridge.gateway_mode_ipv4: ${INTERNAL_GATEWAY_MODE:-isolated}
+  litellm-egress:
+    # LiteLLM to egress, and nothing else.
+    name: litellm-egress
+    internal: true
+    driver_opts: *isolated
   litellm-webui:
     # Open WebUI to LiteLLM, and nothing else. It can't reach the database.
     name: litellm-webui
     internal: true
+    driver_opts: *isolated
+  egress:
+    # The only network of these with a way out, for the egress container alone.
+    name: egress
   webui:
     # Only there to publish the port. Without masquerading, answers from the
     # internet never find their way back, so Open WebUI can't use the internet.
@@ -229,8 +285,11 @@ networks:
       com.docker.network.bridge.enable_ip_masquerade: "false"
   litellm:
     # Fixed name so other stacks can join it as an external network and use
-    # http://litellm:4000 without a published port.
+    # http://litellm:4000 without a published port. It has no way out either: a
+    # container that needs the internet also needs a network of its own.
     name: litellm
+    internal: true
+    driver_opts: *isolated
 
 volumes:
   # Virtual keys, budgets and spend. "docker compose down -v" deletes it.

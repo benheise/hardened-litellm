@@ -1,5 +1,5 @@
 [Unit]
-Description=Update LiteLLM and Open WebUI to their newest verified releases
+Description=Update LiteLLM, its egress proxy and Open WebUI to their newest verified releases
 Documentation=https://docs.litellm.ai/docs/proxy/docker_image_security
 Wants=network-online.target
 After=network-online.target docker.service
@@ -13,7 +13,7 @@ ExecStart=/usr/local/sbin/litellm-update.sh
 StateDirectory=litellm-updater
 StateDirectoryMode=0700
 Environment=HOME=/var/lib/litellm-updater
-# Long enough for an update and a rollback of both, each with HEALTH_TIMEOUT.
+# Long enough for an update and a rollback of each part, each with HEALTH_TIMEOUT.
 TimeoutStartSec=120min
 
 # The script needs the Docker socket, the network, its state directory and the

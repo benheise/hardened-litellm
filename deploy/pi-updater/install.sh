@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install LiteLLM and Open WebUI with verified automatic updates, in one run:
+# Install LiteLLM, its egress proxy and Open WebUI with verified automatic updates, in one run:
 #
 #   sudo bash deploy/pi-updater/install.sh
 #
@@ -12,8 +12,9 @@
 #   3. installs litellm-update.sh, verify-image.sh and the settings file
 #      /etc/litellm-updater.env
 #   4. with no stack in --dir yet: makes the secrets, asks for your provider
-#      keys, verifies the newest release and starts it. A stack that is there
-#      already is kept as it is.
+#      keys, verifies the newest release and starts it, behind a proxy that
+#      connects only to the hosts in egress-allow.txt. A stack that is there
+#      already is kept as it is (but see --egress).
 #   5. adds Open WebUI, the chat page: verifies its newest release, makes it a
 #      LiteLLM key with its own budget, and an administrator account
 #   6. runs the updater once, then enables its daily timer
@@ -30,6 +31,10 @@
 #                       (default: this machine only). New stack only.
 #   --no-webui          LiteLLM only
 #   --webui             add Open WebUI to a stack that runs without it
+#   --egress            put an existing stack that runs without the egress proxy
+#                       behind it. Replaces compose.yaml with this version's,
+#                       keeping the releases, .env and data, and adds the key
+#                       filter to config.yaml. The old files are kept.
 #   --webui-lan-ip ADDR also publish Open WebUI, port 3000, on this IPv4 address
 #                       of the host (default: this machine only)
 #   --webui-budget USD  what Open WebUI may spend per 30 days (default 10)
@@ -62,8 +67,9 @@ REPO_URL=https://github.com/benheise/hardened-litellm
 UNITS=/etc/systemd/system
 
 WEBUI_IMAGE=ghcr.io/benheise/hardened-open-webui
+EGRESS_IMAGE=ghcr.io/benheise/hardened-egress
 DIR=/opt/stacks/litellm YES=0 TIMER=1 IMAGE=ghcr.io/benheise/hardened-litellm
-WEBUI="" WEBUI_LAN_IP="" WEBUI_BUDGET=10
+EGRESS=0 WEBUI="" WEBUI_LAN_IP="" WEBUI_BUDGET=10
 LAN_IP="" MODE="" SOAK="" UPDATE_TIME="" NOTIFY="" PING="" SET_KEY=""
 args=("$@")
 while [ $# -gt 0 ]; do
@@ -72,6 +78,7 @@ while [ $# -gt 0 ]; do
     --dir) DIR=${2:?--dir needs a value}; shift 2 ;;
     --lan-ip) LAN_IP=${2:?--lan-ip needs an address}; shift 2 ;;
     --webui) WEBUI=1; shift ;;
+    --egress) EGRESS=1; shift ;;
     --no-webui) WEBUI=0; shift ;;
     --webui-lan-ip) WEBUI_LAN_IP=${2:?--webui-lan-ip needs an address}; shift 2 ;;
     --webui-budget) WEBUI_BUDGET=${2:?--webui-budget needs an amount}; shift 2 ;;
@@ -180,6 +187,9 @@ if [ -n "$SET_KEY" ]; then
   ask_key "$SET_KEY" || die "no key given; nothing was changed."
   docker compose -p litellm -f "$FILE" restart litellm >/dev/null 2>&1 || die "the key is stored, but LiteLLM could not be restarted."
   ok "$SET_KEY stored; LiteLLM is restarting (about a minute)"
+  case "$SET_KEY" in ANTHROPIC_API_KEY | OPENAI_API_KEY | GEMINI_API_KEY) ;;
+    *) [ ! -f "$DIR/egress-allow.txt" ] || note "Is the provider's address in $DIR/egress-allow.txt? LiteLLM can't reach it otherwise." ;;
+  esac
   exit 0
 fi
 
@@ -202,7 +212,20 @@ newest() { # IMAGE TAG-PREFIX: verifies its newest release; sets ver, digest
   digest=$(sed -n 's/^digest //p' <<<"$got")
   ok "$ver: signed by this repository's build workflow on $(date -d "@$(sed -n 's/^signed //p' <<<"$got")" +%F)"
 }
-wait_until_works() { # litellm|webui
+lan_line() { # NAME FILE: switch on the port line that uses NAME
+  sed -i "s|^\( *\)# - \"\${$1:|\1- \"\${$1:|" "$2"
+  grep -q "^ *- \"\${$1:" "$2" || die "$2 has no line for $1 to switch on."
+}
+# "isolated" networks need Docker 28. An older Docker refuses the word or
+# ignores it; "nat" is what it did before.
+gateway_mode() {
+  local major
+  major=$(docker version -f '{{.Server.Version}}' | cut -d. -f1)
+  if [ "$major" -ge 28 ] 2>/dev/null; then return; fi
+  warn "Docker is older than version 28: LiteLLM can't reach the internet, but it can still open connections to services on this machine."
+  echo INTERNAL_GATEWAY_MODE=nat
+}
+wait_until_works() { # egress|litellm|webui
   for _ in $(seq 120); do
     if "$UPDATER" "--$1" --status >/dev/null 2>&1; then return 0; fi
     sleep 5
@@ -210,7 +233,7 @@ wait_until_works() { # litellm|webui
   return 1
 }
 SRC=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
-for f in deploy/stack.yml deploy/config.yaml scripts/verify-image.sh deploy/pi-updater/litellm-update.sh \
+for f in deploy/stack.yml deploy/config.yaml deploy/egress-allow.txt scripts/verify-image.sh deploy/pi-updater/litellm-update.sh \
   deploy/pi-updater/litellm-update.service deploy/pi-updater/litellm-update.timer deploy/pi-updater/litellm-updater.env.example; do
   [ -f "$SRC/$f" ] || die "$SRC/$f is missing. Run this script from the complete folder."
 done
@@ -274,7 +297,7 @@ if [ "$NEW" = 1 ]; then
   free=$(df -Pk "$root" | awk 'NR == 2 {print int($4 / 1048576)}')
   [ "$free" -ge 5 ] || die "only $free GB free on the disk with $root. The images need about 2.5 GB, and an update keeps two releases."
   ok "$mem MB memory, $free GB free disk"
-  for c in litellm litellm-db; do
+  for c in litellm litellm-db litellm-egress; do
     ! docker inspect "$c" >/dev/null 2>&1 || die "a container named $c exists, but not from $FILE. Remove or rename it first."
   done
   ! docker volume inspect litellm_db-data >/dev/null 2>&1 ||
@@ -324,7 +347,9 @@ ok "$UPDATER and $LIB/verify-image.sh"
 
 # ------------------------------------------------------------------- new stack
 if [ "$NEW" = 1 ]; then
-  step "Verifying the newest release"
+  step "Verifying the newest releases"
+  newest "$EGRESS_IMAGE" egress-
+  egress_digest=$digest
   newest "$IMAGE" ""
 
   step "Setting up $DIR"
@@ -344,14 +369,12 @@ if [ "$NEW" = 1 ]; then
     for k in ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY; do ask_key "$k" || true; done
   fi
   install -m 0644 "$SRC/deploy/config.yaml" "$DIR/config.yaml"
-  { echo COMPOSE_PROJECT_NAME=litellm; [ -z "$LAN_IP" ] || echo "LITELLM_LAN_IP=$LAN_IP"; } >"$DIR/.env"
+  install -m 0644 "$SRC/deploy/egress-allow.txt" "$DIR/egress-allow.txt"
+  { echo COMPOSE_PROJECT_NAME=litellm; gateway_mode; [ -z "$LAN_IP" ] || echo "LITELLM_LAN_IP=$LAN_IP"; } >"$DIR/.env"
   t=$(mktemp)
-  sed "s|$IMAGE@REPLACE_WITH_DIGEST|$IMAGE@$digest|" "$SRC/deploy/stack.yml" >"$t"
+  sed "s|$IMAGE@REPLACE_WITH_DIGEST|$IMAGE@$digest|; s|$EGRESS_IMAGE@REPLACE_WITH_DIGEST|$EGRESS_IMAGE@$egress_digest|" "$SRC/deploy/stack.yml" >"$t"
   if [ -n "$LAN_IP" ]; then
-    # shellcheck disable=SC2016  # the ${...} belongs to compose
-    sed -i 's|^\( *\)# - "${LITELLM_LAN_IP:|\1- "${LITELLM_LAN_IP:|' "$t"
-    # shellcheck disable=SC2016
-    grep -q '^ *- "${LITELLM_LAN_IP:' "$t" || die "deploy/stack.yml has no LAN port line to switch on."
+    lan_line LITELLM_LAN_IP "$t"
   fi
 
   step "Starting it (the images are about 600 MB to download)"
@@ -363,6 +386,70 @@ if [ "$NEW" = 1 ]; then
   note "waiting for it to work (the first start creates the database; allow a few minutes)"
   wait_until_works litellm || { docker logs --tail 20 litellm 2>&1 | sed 's/^/    /' >&2; die "LiteLLM did not start working within 10 minutes (its last log lines are above). After fixing it, run this again."; }
   ok "LiteLLM works: database connected, API answers"
+  wait_until_works egress || die "LiteLLM works, but the egress proxy does not: docker logs litellm-egress shows why."
+  ok "the egress proxy works: it refuses hosts that aren't in $DIR/egress-allow.txt"
+fi
+
+# --------------------------------------------- the proxy, for an existing stack
+if [ "$NEW" = 0 ] && ! grep -q '^  egress:' "$FILE"; then
+  if [ "$EGRESS" = 0 ]; then
+    warn "this stack runs without the egress proxy, so LiteLLM can connect to anywhere. To add it, run this again with --egress."
+  else
+    step "Putting LiteLLM behind the egress proxy"
+    pin() { sed -n "s|^ *image: $1@\(sha256:[0-9a-f]\{64\}\) *\$|\1|p" "$2" | head -1; }
+    ! docker inspect litellm-egress >/dev/null 2>&1 || die "a container named litellm-egress exists already. Remove or rename it."
+    note "compose.yaml is replaced by this version's. Changes of your own in it are lost, except the releases, the LAN addresses and what is in .env."
+    ask "Continue? (chat and API are down for a minute or two)" || die "nothing was changed."
+    newest "$EGRESS_IMAGE" egress-
+    t=$(mktemp)
+    pg_new=$(pin postgres "$SRC/deploy/stack.yml") pg_now=$(pin postgres "$FILE") llm_now=$(pin "$IMAGE" "$FILE") web_now=$(pin "$WEBUI_IMAGE" "$FILE")
+    [ -n "$pg_new" ] && [ -n "$pg_now" ] && [ -n "$llm_now" ] || die "cannot read the releases in $FILE; nothing was changed."
+    sed "s|$IMAGE@REPLACE_WITH_DIGEST|$IMAGE@$llm_now|; s|$EGRESS_IMAGE@REPLACE_WITH_DIGEST|$EGRESS_IMAGE@$digest|; s|postgres@$pg_new|postgres@$pg_now|; s|$WEBUI_IMAGE@REPLACE_WITH_DIGEST|$WEBUI_IMAGE@${web_now:-REPLACE_WITH_DIGEST}|" \
+      "$SRC/deploy/stack.yml" >"$t"
+    for name in LITELLM_LAN_IP WEBUI_LAN_IP; do
+      if grep -q "^ *- \"\${$name:" "$FILE"; then lan_line "$name" "$t"; fi
+    done
+    docker pull -q "$EGRESS_IMAGE@$digest" >/dev/null || die "could not download the proxy; nothing was changed."
+    old=$DIR/before-egress
+    [ ! -e "$old" ] || die "$old is left from an earlier attempt. Look at it, move it away, and run this again."
+    install -d -m 0700 "$old"
+    cp -p "$FILE" "$DIR/config.yaml" "$old/"
+    [ ! -e "$DIR/.env" ] || cp -p "$DIR/.env" "$old/"
+    own_list=1
+    [ -e "$DIR/egress-allow.txt" ] || { own_list=0; install -m 0644 "$SRC/deploy/egress-allow.txt" "$DIR/egress-allow.txt"; }
+    if grep -Eq '^[[:space:]]*(- *)?"?api_base' "$DIR/config.yaml"; then
+      warn "config.yaml names servers of its own (api_base). Add their addresses to $DIR/egress-allow.txt, then: docker compose -p litellm -f $FILE restart egress"
+    fi
+    if ! grep -q '^guardrails:' "$DIR/config.yaml" && grep -q '^litellm_settings:' "$DIR/config.yaml"; then
+      # The part of this version's config.yaml from the filter's comment to the next section.
+      block=$(sed -n '/^# Replaces keys that slipped/,/^litellm_settings:/p' "$SRC/deploy/config.yaml" | sed '$d')
+      c=$(mktemp)
+      BLOCK="$block" awk '/^litellm_settings:/ && !done { print ENVIRON["BLOCK"] "\n"; done = 1 } { print }' "$DIR/config.yaml" >"$c"
+      cat "$c" >"$DIR/config.yaml"
+      rm -f "$c"
+    else note "config.yaml has guardrails already, or an unusual layout: the key filter was not added."; fi
+    mode=$(gateway_mode)
+    if [ -n "$mode" ] && ! grep -q '^INTERNAL_GATEWAY_MODE=' "$DIR/.env" 2>/dev/null; then echo "$mode" >>"$DIR/.env"; fi
+    go_back() {
+      for c in litellm-egress litellm; do docker logs --tail 10 "$c" 2>&1 | sed "s/^/    $c: /" >&2 || true; done
+      docker compose -p litellm -f "$FILE" down >/dev/null 2>&1 || true
+      cat "$old/compose.yaml" >"$FILE"
+      cat "$old/config.yaml" >"$DIR/config.yaml"
+      [ "$own_list" = 1 ] || rm -f "$DIR/egress-allow.txt"
+      docker compose -p litellm -f "$FILE" up -d >/dev/null 2>&1 || die "$1 AND the old setup could not be started again. Its files are in $old."
+      rm -rf "$old"
+      die "$1 The old setup is back."
+    }
+    # Networks can't be changed in place, so everything stops once. The data is in volumes, which stay.
+    docker compose -p litellm -f "$FILE" down >/dev/null 2>&1 || { rm -rf "$old"; die "the stack could not be stopped. If another stack uses the network \"litellm\", stop that one first. Then: docker compose -p litellm -f $FILE up -d"; }
+    cat "$t" >"$FILE"
+    rm -f "$t"
+    docker compose -p litellm -f "$FILE" up -d >/dev/null 2>&1 || go_back "the new setup could not be started."
+    { wait_until_works litellm && wait_until_works egress; } || go_back "LiteLLM did not work behind the proxy."
+    if [ -n "$web_now" ] && grep -q '^COMPOSE_PROFILES=.*webui' "$DIR/.env" 2>/dev/null; then wait_until_works webui || go_back "Open WebUI did not work with the new setup."; fi
+    ok "LiteLLM works behind the proxy. Allowed hosts: $DIR/egress-allow.txt. The old files are in $old"
+  fi
+elif [ "$EGRESS" = 1 ]; then ok "the egress proxy is part of the stack"
 fi
 
 # ------------------------------------------------------------------ Open WebUI
@@ -397,10 +484,7 @@ PY
   origins="http://127.0.0.1:3000;http://localhost:3000"
   if [ -n "$WEBUI_LAN_IP" ]; then
     origins="$origins;http://$WEBUI_LAN_IP:3000"
-    # shellcheck disable=SC2016  # the ${...} belongs to compose
-    sed -i 's|^\( *\)# - "${WEBUI_LAN_IP:|\1- "${WEBUI_LAN_IP:|' "$t"
-    # shellcheck disable=SC2016
-    grep -q '^ *- "${WEBUI_LAN_IP:' "$t" || die "$FILE has no LAN port line for Open WebUI to switch on."
+    lan_line WEBUI_LAN_IP "$t"
   fi
   note "downloading it (about 220 MB)"
   docker pull -q "$WEBUI_IMAGE@$digest" >/dev/null || die "could not download Open WebUI. Run this again with --webui."
@@ -464,6 +548,9 @@ if grep -q '^COMPOSE_PROFILES=.*webui' "$DIR/.env" 2>/dev/null; then
   echo "  Chat page:    $(sed -n 's/^WEBUI_ORIGINS=//p' "$DIR/.env" | sed 's/;/  /g')"
   echo "                user \"admin@localhost\", first password:"
   echo "                sudo cat $SECRETS/webui/WEBUI_ADMIN_PASSWORD   (change it after signing in)"
+fi
+if [ -f "$DIR/egress-allow.txt" ]; then
+  echo "  Way out:      only to the hosts in $DIR/egress-allow.txt"
 fi
 echo "  Save now:     copy the files in $SECRETS to your password manager. The backups"
 echo "                hold the data, not these."
