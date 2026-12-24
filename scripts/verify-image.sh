@@ -25,7 +25,8 @@
 #
 # Prints on success (stdout):  digest sha256:...
 #                              version v...
-#                              signed EPOCH     (from the transparency log)
+#                              signed EPOCH     (when it was signed; for this
+#                                               repository's image, scanned)
 # Exit status: 0 verified, 1 refused, 2 usage or missing tool, 3 no such image.
 #
 #   COSIGN_TRUSTED_ROOT  a Sigstore trusted_root.json, for a host that cannot
@@ -75,10 +76,24 @@ trust=(--certificate-identity "$IDENTITY" --certificate-oidc-issuer "$ISSUER")
 err=$(mktemp)
 trap 'rm -f "$err"' EXIT
 sigs=$(cosign verify "${trust[@]}" --output json "$image@$digest" 2>"$err") || { cat "$err" >&2; refuse "no valid signature from $IDENTITY"; }
-# The first time it was signed. Signing the same digest again later doesn't
-# make it younger.
-signed=$(jq -r '[.[].optional.Bundle.Payload.integratedTime | numbers] | min // empty' <<<"$sigs")
-[[ "$signed" =~ ^[0-9]+$ ]] || refuse "the signature carries no transparency-log time"
+if [[ "$image" == "$OWN" ]]; then
+  # cosign's newer signature format doesn't show the time here. The build signs
+  # a scan report for each platform, with the time of the scan.
+  signed=""
+  platforms=$(docker buildx imagetools inspect "$image@$digest" --raw | jq -r '.manifests[] | select(.platform.os == "linux") | .digest')
+  [[ -n "$platforms" ]] || refuse "it is not a multi-platform image"
+  for p in $platforms; do
+    att=$(cosign verify-attestation "${trust[@]}" --type vuln "$image@$p" 2>"$err") || { cat "$err" >&2; refuse "no valid scan report for $p"; }
+    t=$(jq -rs 'map(.payload | @base64d | fromjson | .predicate.metadata.scanFinishedOn | strings) | min // empty' <<<"$att")
+    t=$(date -u -d "${t:-none}" +%s 2>/dev/null) || refuse "the scan report of $p has no time"
+    [[ -n "$signed" ]] && (( signed <= t )) || signed=$t
+  done
+else
+  # The first time it was signed. Signing the same digest again later doesn't
+  # make it younger.
+  signed=$(jq -r '[.[].optional.Bundle.Payload.integratedTime | numbers] | min // empty' <<<"$sigs")
+fi
+[[ "$signed" =~ ^[0-9]+$ ]] || refuse "its signature carries no time"
 
 # The digest covers the image settings, so the signature vouches for them too.
 images=$(docker buildx imagetools inspect "$image@$digest" --format '{{json .Image}}')

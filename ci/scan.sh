@@ -15,6 +15,7 @@ trivy() {
   docker run --rm -v /var/run/docker.sock:/var/run/docker.sock:ro -v "$out:/out" -v trivy-cache:/root/.cache "$TRIVY_IMAGE" "$@"
 }
 trivy image -q --scanners vuln --timeout 15m --format json -o /out/trivy.json "$image"
+trivy image -q --scanners vuln --timeout 15m --format cosign-vuln -o /out/trivy.cosign-vuln.json "$image"
 trivy image -q --timeout 15m --format spdx-json -o /out/sbom.spdx.json "$image"
 if [ "$(id -u)" != 0 ]; then sudo chown -R "$(id -u):$(id -g)" "$out"; fi
 {
