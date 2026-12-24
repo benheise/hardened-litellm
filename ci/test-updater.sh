@@ -12,12 +12,13 @@ trap 'rm -rf "$top"' EXIT
 d() { printf 'sha256:'; printf "$1%.0s" {1..64}; }
 A=$(d a) B=$(d b) C=$(d c) P=$(d d) Q=$(d e)
 img=ghcr.io/benheise/hardened-litellm web=ghcr.io/benheise/hardened-open-webui
-W=$(d 1) X=$(d 2)
+out_=ghcr.io/benheise/hardened-egress
+W=$(d 1) X=$(d 2) Y=$(d 3) Z=$(d 4)
 
 mkdir "$top/bin"
 # State in $T: tags, running, running-db, bad (digests that never work),
 # down (nothing works), nopull, noup, nodump, norestore, pgtag, db, calls;
-# with webui also: running-web, web-data.
+# with webui also: running-web, web-data; with egress: running-egress.
 cat > "$top/bin/docker" <<'STUB'
 #!/usr/bin/env bash
 echo "$*" >> "$T/calls"
@@ -27,7 +28,9 @@ case "$*" in
   "buildx imagetools inspect postgres"*Image*) echo "{\"linux/arm64\":{\"config\":{\"Env\":[\"PG_MAJOR=$(grep -qF "$(cut -d@ -f2 <<<"$4" | cut -d' ' -f1)" "$T/pg18" 2>/dev/null && echo 18 || echo 17)\"]}}}" ;;
   "inspect litellm-db"*) cat "$T/running-db" ;;
   "inspect open-webui"*) cat "$T/running-web" ;;
-  compose*"config --services") echo litellm; echo db; [[ ! -e "$T/running-web" ]] || echo open-webui ;;
+  compose*"config --services") echo litellm; echo db; [[ ! -e "$T/running-web" ]] || echo open-webui; [[ ! -e "$T/running-egress" ]] || echo egress ;;
+  "inspect litellm-egress"*) cat "$T/running-egress" ;;
+  "exec litellm python -c"*egress:3128*|"exec litellm python -c"*'"egress", 3128'*) [[ ! -e "$T/down" ]] && ! grep -qF "$(cut -d@ -f2 "$T/running-egress")" "$T/bad" ;;
   "exec open-webui python -c"*) [[ ! -e "$T/down" ]] && ! grep -qF "$(cut -d@ -f2 "$T/running-web")" "$T/bad" ;;
   "exec open-webui python /app/data.py backup") cat "$T/web-data" ;;
   "run "*"data.py check") cat >/dev/null ;;
@@ -56,6 +59,7 @@ case "$*" in
       [[ "$web" == "$(cat "$T/running-web")" ]] || echo "migrated by ${web#*@}" >> "$T/web-data"
       echo "$web" > "$T/running-web"
     fi
+    [[ ! -e "$T/running-egress" ]] || sed -n 's/^ *image: \(.*hardened-egress@.*\)/\1/p' "$T/compose.yaml" > "$T/running-egress"
     [[ ! -e "$T/kill" ]] || { rm "$T/kill"; kill -9 "$PPID"; } ;;
   *) echo "stub docker: unexpected: $*" >&2; exit 99 ;;
 esac
@@ -216,6 +220,30 @@ run; expect 0 "$B" "cut short before its checks"
 web_is "$X" "and Open WebUI is updated"
 start "Open WebUI: dry run and status cover both"; with_webui; run --dry-run; expect 0 "$A" "verified update available: Open WebUI v0.1.0-h1 -> v0.2.0-h1"
 run --status; claim "status names both" test "$(grep -c 'it works' <<<"$out")" = 2
+
+with_egress() { # also runs the proxy v3.0.0-h1, and v3.0.0-h2 is published
+  printf '  egress:\n    image: %s@%s\n' "$out_" "$Y" >> "$T/compose.yaml"
+  echo "$out_@$Y" > "$T/running-egress"
+  printf 'egress-v3.0.0-h1\negress-v3.0.0-h2\n' >> "$T/tags"
+  printf 'v3.0.0-h1 %s\nv3.0.0-h2 %s\n' "$Y" "$Z" >> "$T/versions"
+  echo 200 > "$T/age-v3.0.0-h1"; echo 100 > "$T/age-v3.0.0-h2"
+}
+egress_is() { claim "$2" test "$(cut -d@ -f2 "$T/running-egress") $(sed -n 's/^    image: .*egress@//p' "$T/compose.yaml")" = "$1 $1"; }
+start "egress: one run updates all three"; with_webui; with_egress; run; expect 0 "$B" "updated the egress proxy to v3.0.0-h2 (was v3.0.0-h1)"
+egress_is "$Z" "the proxy runs the new release"; web_is "$X" "and so does Open WebUI"
+claim "one ping for all" test "$(grep -c '^http://ping |' "$T/http")" = 1
+run; expect 0 "$B" "up to date: the egress proxy v3.0.0-h2"
+run --egress --rollback --yes; expect 0 "$B" "went back to the egress proxy v3.0.0-h1"
+egress_is "$Y" "only the proxy went back"
+claim "LiteLLM's data was not touched" absent dropdb "$T/calls"
+start "egress: a failed release is rolled back, and LiteLLM is updated"; with_egress; echo "$Z" > "$T/bad"; run; expect 1 "$B" "the egress proxy v3.0.0-h2 did not work"
+egress_is "$Y" "the proxy is back"
+run; expect 0 "$B" "passing it over"
+start "egress: killed after the switch, next run finishes"; with_egress; touch "$T/kill"; run --egress; run; expect 0 "$B" "cut short before its checks"
+egress_is "$Z" "and the proxy is updated"
+start "egress: status, dry run and backup"; with_egress; run --status; expect 0 "$A" "refuses hosts that aren't listed"
+run --dry-run; expect 0 "$A" "verified update available: the egress proxy v3.0.0-h1 -> v3.0.0-h2"
+run --backup; expect 0 "$A" "data saved to"
 
 if (( failed )); then echo "test-updater.sh: $failed failed"; exit 1; fi
 echo "test-updater.sh: all passed"

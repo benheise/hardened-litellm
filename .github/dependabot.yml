@@ -23,3 +23,10 @@ updates:
         update-types: [version-update:semver-major]
       # The workflow moves this one.
       - dependency-name: chainguard/wolfi-base
+  # The Go image for builds of the proxy by hand; the workflow uses another.
+  - package-ecosystem: docker
+    directory: /egress
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7

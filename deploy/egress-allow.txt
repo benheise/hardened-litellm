@@ -1,0 +1,21 @@
+# The only places LiteLLM can connect to. After a change:
+#   cd /opt/stacks/litellm && sudo docker compose restart egress
+#
+# One entry per line:
+#   api.example.com             HTTPS on port 443
+#   api.example.com:8443        HTTPS on another port
+#   *.example.com               HTTPS to every name under example.com, not to
+#                               example.com itself. Avoid it for a cloud where
+#                               anyone can get a name.
+#   http://192.168.1.50:11434   plain HTTP, for a model server at home
+#
+# A refused connection shows as "denied" in: docker logs litellm-egress
+
+api.anthropic.com
+api.openai.com
+generativelanguage.googleapis.com   # Gemini
+
+# LiteLLM's price list. Without it, a new model has no price and budgets don't
+# count it. Anyone can publish files here, so it lets LiteLLM read from
+# anywhere on GitHub, but not send.
+raw.githubusercontent.com

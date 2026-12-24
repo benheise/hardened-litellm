@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Keep a LiteLLM deployment, and its Open WebUI, on the newest *verified* releases.
+# Keep a LiteLLM deployment, with its egress proxy and Open WebUI, on the newest
+# *verified* releases.
 #
 #   litellm-update.sh                    check, verify, and update (or notify, see MODE)
 #   litellm-update.sh --dry-run          check and verify only; change nothing
@@ -9,16 +10,17 @@
 #                                        update, with the data saved then
 #   litellm-update.sh --update-postgres  move Postgres to the newest build of POSTGRES_TAG
 #
-# The first four do LiteLLM and then Open WebUI, if the stack runs it. Each is
-# updated, and rolled back, on its own. --litellm or --webui before the action
-# picks one; --rollback means LiteLLM without it.
+# The first four do the egress proxy, LiteLLM, and then Open WebUI, as far as the
+# stack runs them. Each is updated, and rolled back, on its own. --egress,
+# --litellm or --webui before the action picks one; --rollback means LiteLLM
+# without it.
 #
 # deploy/pi-updater/install.sh installs this script, its settings and a daily
 # timer.
 #
 # Each run:
-#   1. lists the releases (vX.Y.Z-hN, or webui-vX.Y.Z-hN: upstream's
-#      version, then this repository's build number) newer than the running one. A newer
+#   1. lists the releases (vX.Y.Z-hN, webui-vX.Y.Z-hN or egress-vX.Y.Z-hN:
+#      the version, then this repository's build number) newer than the running one. A newer
 #      version number is the only way forward, so a tag that was moved back
 #      changes nothing;
 #   2. takes the newest one that passes scripts/verify-image.sh (signature by
@@ -42,7 +44,7 @@
 # Settings: /etc/litellm-updater.env (root:root, 0600), see the example file.
 # The script reads it itself; a variable set in the environment wins.
 #
-# State, in STATE_DIR (webui/ in it for Open WebUI): previous, skip, pending, told-* and backups/. Remove a
+# State, in STATE_DIR (webui/ and egress/ in it for those): previous, skip, pending, told-* and backups/. Remove a
 # line from skip to try a failed release again.
 #
 # Needs: bash, curl, jq, git, flock, docker (buildx, compose), cosign 3.x.
@@ -52,10 +54,10 @@ umask 077
 action=run yes=0 part=""
 for arg in "$@"; do
   case "$arg" in
-    --litellm | --webui) part=${arg#--} ;;
+    --egress | --litellm | --webui) part=${arg#--} ;;
     --dry-run | --status | --backup | --rollback | --update-postgres) action=${arg#--} ;;
     --yes) yes=1 ;;
-    *) echo "usage: litellm-update.sh [--litellm|--webui] [--dry-run|--status|--backup|--rollback [--yes]|--update-postgres]" >&2; exit 2 ;;
+    *) echo "usage: litellm-update.sh [--egress|--litellm|--webui] [--dry-run|--status|--backup|--rollback [--yes]|--update-postgres]" >&2; exit 2 ;;
   esac
 done
 
@@ -70,7 +72,7 @@ if [[ -r "$CONFIG" ]]; then
     val=${val%"${val##*[![:space:]]}"}
     if [[ "$val" =~ ^\"(.*)\"$ || "$val" =~ ^\'(.*)\'$ ]]; then val=${BASH_REMATCH[1]}; fi
     case $key in
-      COMPOSE_FILE | COMPOSE_PROJECT | CONTAINER | DB_CONTAINER | IMAGE | WEBUI_CONTAINER | WEBUI_IMAGE | POSTGRES_TAG | RELEASES_URL | MODE | VERIFY_SCRIPT | \
+      COMPOSE_FILE | COMPOSE_PROJECT | CONTAINER | DB_CONTAINER | IMAGE | WEBUI_CONTAINER | WEBUI_IMAGE | EGRESS_CONTAINER | EGRESS_IMAGE | POSTGRES_TAG | RELEASES_URL | MODE | VERIFY_SCRIPT | \
         STATE_DIR | STALE_DAYS | MIN_RELEASE_AGE_HOURS | MIN_FREE_GB | KEEP_BACKUPS | HEALTH_TIMEOUT | NOTIFY_URL | PING_URL)
         [[ -z "${!key+set}" || -n "${from_file[$key]:-}" ]] || continue
         from_file[$key]=1
@@ -87,6 +89,8 @@ DB_CONTAINER=${DB_CONTAINER:-litellm-db}
 IMAGE=${IMAGE:-ghcr.io/benheise/hardened-litellm}
 WEBUI_CONTAINER=${WEBUI_CONTAINER:-open-webui}
 WEBUI_IMAGE=${WEBUI_IMAGE:-ghcr.io/benheise/hardened-open-webui}
+EGRESS_CONTAINER=${EGRESS_CONTAINER:-litellm-egress}
+EGRESS_IMAGE=${EGRESS_IMAGE:-ghcr.io/benheise/hardened-egress}
 POSTGRES_TAG=${POSTGRES_TAG:-17-alpine}
 RELEASES_URL=${RELEASES_URL:-https://github.com/benheise/hardened-litellm}
 MODE=${MODE:-update}
@@ -120,34 +124,48 @@ done
 
 compose() { docker compose --progress quiet -p "$COMPOSE_PROJECT" -f "$COMPOSE_FILE" "$@"; }
 
-# Both parts: one after the other, so that trouble with one doesn't hold back
-# the other. One ping for the two.
+# All parts: one after the other, so that trouble with one doesn't hold back
+# the others. One ping for all.
 if [[ -z "$part" ]]; then
   part=litellm
   if [[ "$action" =~ ^(run|dry-run|status|backup)$ ]]; then
     services=$(compose config --services) || bad_setting "docker compose cannot read $COMPOSE_FILE"
-    if grep -qx open-webui <<<"$services"; then
+    parts=()
+    if grep -qx egress <<<"$services"; then parts+=(egress); fi
+    parts+=(litellm)
+    if grep -qx open-webui <<<"$services"; then parts+=(webui); fi
+    if (( ${#parts[@]} > 1 )); then
       flags=() rc=0
       [[ "$action" == run ]] || flags=("--$action")
       [[ "$action" != run ]] || trap 'ping_url /fail; exit 1' TERM INT
-      PING_URL='' "$0" --litellm "${flags[@]}" || rc=1
-      PING_URL='' "$0" --webui "${flags[@]}" || rc=1
+      for p in "${parts[@]}"; do
+        [[ "$p $action" != "egress backup" ]] || continue
+        PING_URL='' "$0" "--$p" "${flags[@]}" || rc=1
+      done
       if [[ "$action" == run ]]; then if (( rc == 0 )); then ping_url; else ping_url /fail; fi; fi
       exit "$rc"
     fi
   fi
 fi
 [[ "$part $action" != "webui update-postgres" ]] || bad_setting "Open WebUI has no Postgres"
+[[ ! "$part $action" =~ ^egress\ (update-postgres|backup)$ ]] || bad_setting "the egress proxy has no data"
 lock=$STATE_DIR/lock service=litellm name=LiteLLM ext=dump tag_prefix=""
 if [[ "$part" == webui ]]; then
   IMAGE=$WEBUI_IMAGE CONTAINER=$WEBUI_CONTAINER STATE_DIR=$STATE_DIR/webui
   service=open-webui name="Open WebUI" ext=tar.gz tag_prefix=webui-
 fi
+# Where the check of a release runs: LiteLLM is the proxy's client, and the
+# proxy's own image has nothing to run a check with.
+probe_in=$CONTAINER
+if [[ "$part" == egress ]]; then
+  IMAGE=$EGRESS_IMAGE CONTAINER=$EGRESS_CONTAINER STATE_DIR=$STATE_DIR/egress
+  service=egress name="the egress proxy" tag_prefix=egress-
+fi
 
 backups=$STATE_DIR/backups
 previous=$STATE_DIR/previous # "<digest> <backup>": the release before the last update, and the data saved then
 skip=$STATE_DIR/skip         # "<digest> <version>" lines: releases that failed here
-pending=$STATE_DIR/pending   # "<litellm|webui|postgres> <new digest> <old digest> <backup> [failed]" while a switch is unfinished
+pending=$STATE_DIR/pending   # "<egress|litellm|webui|postgres> <new digest> <old digest> <backup> [failed]" while a switch is unfinished
 
 # --------------------------------------------------------------- the deployment
 repo_of() { if [[ "$1" == postgres ]]; then echo postgres; else echo "$IMAGE"; fi; }
@@ -197,7 +215,20 @@ req = urllib.request.Request(os.environ["OPENAI_API_BASE_URL"] + "/models", head
 assert isinstance(json.load(urllib.request.urlopen(req, timeout=20))["data"], list)
 '
 fi
-works() { timeout 60 docker exec "$CONTAINER" python -c "$probe" >/dev/null 2>&1; }
+if [[ "$part" == egress ]]; then
+  # In: LiteLLM answers through it. Out: it refuses a host that isn't listed.
+  # Nothing here needs the internet, so an outage doesn't count as a failure.
+  probe='
+import http.client
+litellm = http.client.HTTPConnection("egress", 4000, timeout=20)
+litellm.request("GET", "/health/liveliness")
+assert litellm.getresponse().status == 200
+proxy = http.client.HTTPConnection("egress", 3128, timeout=10)
+proxy.request("CONNECT", "not-listed.invalid:443")
+assert proxy.getresponse().status == 403
+'
+fi
+works() { timeout 60 docker exec "$probe_in" python -c "$probe" >/dev/null 2>&1; }
 works_within() { # SECONDS [KIND DIGEST]: it works, and KIND runs DIGEST; at least one try
   local deadline=$((SECONDS + $1))
   while :; do
@@ -232,6 +263,7 @@ webui_data() { # IMAGE ACTION: webui/data.py on the volume of a stopped Open Web
 }
 backup() { # LABEL [IMAGE]: prints the file name. IMAGE: Open WebUI is stopped; use this image to read its data
   local f
+  if [[ "$part" == egress ]]; then echo -; return; fi # nothing to save
   f=$backups/$1-$(date -u +%Y%m%dT%H%M%SZ).$ext
   install -d -m 0700 "$backups" || return 1
   if [[ "$part" == webui ]]; then
@@ -254,11 +286,13 @@ backup() { # LABEL [IMAGE]: prints the file name. IMAGE: Open WebUI is stopped; 
 }
 prune_backups() { # keep the newest ones, and always the one --rollback needs
   local keep=""
+  [[ "$part" != egress ]] || return 0
   [[ ! -s "$previous" ]] || read -r _ keep < "$previous"
   find "$backups" -maxdepth 1 -name "*.$ext" -printf '%T@ %p\n' 2>/dev/null | sort -rn | tail -n +$((KEEP_BACKUPS + 1)) \
     | cut -d' ' -f2- | while IFS= read -r f; do [[ "$f" == "$keep" ]] || rm -f "$f"; done
 }
 restore() { # FILE DIGEST: replace the data; what is there now is saved first. DIGEST is the release that made FILE
+  [[ "$part" != egress ]] || return 0
   [[ -s "$1" ]] || return 1
   compose stop "$service" >/dev/null || return 1
   if [[ "$part" == webui ]]; then
@@ -315,7 +349,7 @@ roll_back() { # KIND NEW OLD BACKUP REASON; never returns
 deploy() { # KIND NEW OLD LABEL: save the data, switch, check
   local file
   file=$(backup "$4") || die "could not save the data; nothing was changed"
-  log "data saved to $file"
+  [[ "$file" == - ]] || log "data saved to $file"
   echo "$1 $2 $3 $file" > "$pending"
   sync "$pending"
   switch "$1" "$3" "$2" || roll_back "$1" "$2" "$3" "$file" "could not be deployed"
@@ -332,11 +366,14 @@ enough_space() {
 if [[ "$action" == status ]]; then
   have=$(pinned "$part") || { log "expected exactly one $IMAGE@sha256:<digest> in $COMPOSE_FILE"; exit 1; }
   log "$name $(version_of "$have"), $IMAGE@$have"
-  [[ "$part" == webui ]] || log "Postgres $(docker exec "$DB_CONTAINER" postgres --version 2>/dev/null | awk '{print $3}' | grep . || echo 'not running')"
+  [[ "$part" != litellm ]] || log "Postgres $(docker exec "$DB_CONTAINER" postgres --version 2>/dev/null | awk '{print $3}' | grep . || echo 'not running')"
   [[ ! -s "$pending" ]] || log "an update was cut short; the next run finishes it"
   if [[ -s "$previous" ]]; then read -r p _ < "$previous"; log "--rollback goes back to $(version_of "$p")"; fi
-  log "newest backup: $(find "$backups" -maxdepth 1 -name "*.$ext" -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2- | grep . || echo none)"
-  if works; then log "it works: database connected, API answers"; exit 0; fi
+  [[ "$part" == egress ]] || log "newest backup: $(find "$backups" -maxdepth 1 -name "*.$ext" -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -1 | cut -d' ' -f2- | grep . || echo none)"
+  if works; then
+    if [[ "$part" == egress ]]; then log "it works: passes requests to LiteLLM, refuses hosts that aren't listed"; else log "it works: database connected, API answers"; fi
+    exit 0
+  fi
   log "it does NOT work; see: docker logs $CONTAINER"
   exit 1
 fi
@@ -416,8 +453,10 @@ if [[ "$action" == rollback ]]; then
   [[ -s "$previous" ]] || die "there is no earlier release on record"
   read -r p_old p_file < "$previous"
   [[ "$p_old" != "$have" ]] || die "the release before the last update already runs"
-  log "going back from $(version_of "$have") to $(version_of "$p_old"), with the data saved in $p_file."
-  if [[ "$part" == webui ]]; then log "Chats, accounts and uploads made since then are lost (a copy of the current data is kept)."
+  if [[ "$part" == egress ]]; then log "going back from $(version_of "$have") to $(version_of "$p_old")."
+  else log "going back from $(version_of "$have") to $(version_of "$p_old"), with the data saved in $p_file."; fi
+  if [[ "$part" == egress ]]; then log "LiteLLM's requests are interrupted for a few seconds."
+  elif [[ "$part" == webui ]]; then log "Chats, accounts and uploads made since then are lost (a copy of the current data is kept)."
   else log "Keys, budgets and spend recorded since then are lost (a copy of the current database is kept)."; fi
   if (( ! yes )); then
     read -r -p "Continue? [y/N] " a </dev/tty || a=n

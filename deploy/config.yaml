@@ -4,7 +4,8 @@
 model_list:
   # Each entry opens every model of one provider, under its own name, for
   # example "anthropic/claude-haiku-5-5". An entry without a key file does
-  # nothing: its requests fail. Delete the providers you don't use.
+  # nothing: its requests fail. Delete the providers you don't use. A new one
+  # also needs its address in egress-allow.txt.
   - model_name: anthropic/*
     litellm_params:
       model: anthropic/*
@@ -17,11 +18,31 @@ model_list:
     litellm_params:
       model: gemini/*
       api_key: os.environ/GEMINI_API_KEY
-  # A local model server, for example Ollama on another machine:
+  # A local model server, for example Ollama on another machine. Also add
+  # http://192.168.1.50:11434 to egress-allow.txt:
   # - model_name: local/qwen
   #   litellm_params:
   #     model: ollama_chat/qwen3:8b
   #     api_base: http://192.168.1.50:11434
+
+# Replaces keys that slipped into a prompt, such as in a pasted log, with
+# [..._REDACTED] before the request leaves the Pi. It recognises these formats
+# only. MASK rather than BLOCK: a blocked key would stay in the chat's history
+# and stop every later message. Left out on purpose: aws_secret_key, which
+# matches any 40 letters and digits, such as every git commit.
+guardrails:
+  - guardrail_name: leaked-keys
+    litellm_params:
+      guardrail: litellm_content_filter
+      mode: pre_call
+      default_on: true
+      patterns:
+        - {pattern_type: prebuilt, pattern_name: anthropic_api_key, action: MASK}
+        - {pattern_type: prebuilt, pattern_name: openai_api_key, action: MASK}
+        - {pattern_type: prebuilt, pattern_name: gemini_api_key, action: MASK}
+        - {pattern_type: prebuilt, pattern_name: github_token, action: MASK}
+        - {pattern_type: prebuilt, pattern_name: aws_access_key, action: MASK}
+        - {pattern_type: prebuilt, pattern_name: slack_token, action: MASK}
 
 litellm_settings:
   drop_params: true             # ignore a parameter that the chosen provider doesn't know
