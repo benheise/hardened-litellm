@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Test deploy/pi-updater/litellm-update.sh against stand-ins for docker, git
 # and verify-image.sh: no daemon, network or registry. Each case starts from a
-# deployment that runs v1.0.0 while v1.1.0 is published.
+# deployment that runs v1.0.0-h1 while v1.1.0-h1 is published.
 #
 #   ci/test-updater.sh
 set -euo pipefail
@@ -11,7 +11,7 @@ top=$(mktemp -d)
 trap 'rm -rf "$top"' EXIT
 d() { printf 'sha256:'; printf "$1%.0s" {1..64}; }
 A=$(d a) B=$(d b) C=$(d c) P=$(d d) Q=$(d e)
-img=ghcr.io/berriai/litellm
+img=ghcr.io/benheise/hardened-litellm
 
 mkdir "$top/bin"
 # State in $T: tags, running, running-db, bad (digests that never work),
@@ -25,7 +25,7 @@ case "$*" in
   "buildx imagetools inspect postgres"*Image*) echo "{\"linux/arm64\":{\"config\":{\"Env\":[\"PG_MAJOR=$(grep -qF "$(cut -d@ -f2 <<<"$4" | cut -d' ' -f1)" "$T/pg18" 2>/dev/null && echo 18 || echo 17)\"]}}}" ;;
   "inspect litellm-db"*) cat "$T/running-db" ;;
   "inspect litellm"*) cat "$T/running" ;;
-  "image inspect"*) echo "LITELLM_RELEASE_TAG=$(sed -n "s/ $(cut -d@ -f2 <<<"$3" | cut -d' ' -f1)\$//p" "$T/versions")" ;;
+  "image inspect"*) echo "HARDENED_VERSION=$(sed -n "s/ $(cut -d@ -f2 <<<"$3" | cut -d' ' -f1)\$//p" "$T/versions")" ;;
   "exec litellm python"*) [[ ! -e "$T/down" ]] && ! grep -qF "$(cut -d@ -f2 "$T/running")" "$T/bad" && ! grep -qF "$(cut -d@ -f2 "$T/running-db")" "$T/bad" ;;
   *pg_isready*) ;;
   *pg_dump*) [[ ! -e "$T/nodump" ]] && cat "$T/db" ;;
@@ -74,9 +74,9 @@ failed=0 name=""
 start() {
   name=$1 T=$(mktemp -d "$top/case.XXXX")
   export T
-  printf 'v1.0.0\nv1.1.0\nv1.1.0-rc.1\nv0.9.0\nnightly\n' > "$T/tags"
-  printf 'v1.0.0 %s\nv1.1.0 %s\n' "$A" "$B" > "$T/versions"
-  echo 200 > "$T/age-v1.0.0"; echo 100 > "$T/age-v1.1.0"
+  printf 'v1.0.0-h1\nv1.1.0-h1\nv1.1.0-rc.1\nv0.9.0-h1\nnightly\n' > "$T/tags"
+  printf 'v1.0.0-h1 %s\nv1.1.0-h1 %s\n' "$A" "$B" > "$T/versions"
+  echo 200 > "$T/age-v1.0.0-h1"; echo 100 > "$T/age-v1.1.0-h1"
   echo "$img@$A" > "$T/running"; echo "postgres@$P" > "$T/running-db"; echo "$P" > "$T/pgtag"
   echo "original data" > "$T/db"; : > "$T/bad"; : > "$T/calls"; : > "$T/http"
   printf 'services:\n  litellm:\n    # image: %s@%s\n    image: %s@%s\n  db:\n    image: postgres@%s\n' "$img" "$C" "$img" "$A" "$P" > "$T/compose.yaml"
@@ -100,36 +100,36 @@ expect() { # RC LITELLM-DIGEST TEXT [POSTGRES-DIGEST]
 }
 claim() { local what=$1; shift; if "$@"; then echo "ok      $what"; else failed=$((failed + 1)); echo "FAIL    $what"; fi; }
 absent() { ! grep -q "$@"; }
-newer() { echo v1.2.0 >> "$T/tags"; echo "v1.2.0 $C" >> "$T/versions"; echo "$1" > "$T/age-v1.2.0"; }
+newer() { echo v1.2.0-h1 >> "$T/tags"; echo "v1.2.0-h1 $C" >> "$T/versions"; echo "$1" > "$T/age-v1.2.0-h1"; }
 
-start "updates to a verified release"; run; expect 0 "$B" "updated LiteLLM to v1.1.0 (was v1.0.0)"
+start "updates to a verified release"; run; expect 0 "$B" "updated LiteLLM to v1.1.0-h1 (was v1.0.0-h1)"
 claim "saved the database first" grep -qx "original data" "$T"/state/backups/v1.0.0-*.dump
 claim "leaves no unfinished marker" test ! -e "$T/state/pending"
 claim "sends a message and a ping" grep -q '^http://ping |' "$T/http"
 claim "left the comment alone" grep -q "# image: $img@$C" "$T/compose.yaml"
 run; expect 0 "$B" "up to date"
-newer 80; run; expect 0 "$C" "updated LiteLLM to v1.2.0"
+newer 80; run; expect 0 "$C" "updated LiteLLM to v1.2.0-h1"
 claim "removes the image before the previous one" grep -q "^image rm $img@$A" "$T/calls"
 
-start "rollback by hand restores release and database"; run; echo "later data" >> "$T/db"; run --rollback --yes; expect 0 "$A" "went back to LiteLLM v1.0.0"
+start "rollback by hand restores release and database"; run; echo "later data" >> "$T/db"; run --rollback --yes; expect 0 "$A" "went back to LiteLLM v1.0.0-h1"
 claim "the old data is back" absent "later data" "$T/db"
 claim "the newer data was saved" grep -q "later data" "$T"/state/backups/before-restore-*.dump
 run; expect 0 "$A" "passing it over"
 run --rollback --yes; expect 1 "$A" "no earlier release"
 
-start "young release is passed over for the one before it"; newer 5; run; expect 0 "$B" "v1.2.0 is verified, but only 5 h old"
-run MIN_RELEASE_AGE_HOURS=0; expect 0 "$C" "updated LiteLLM to v1.2.0"
-start "only a young release: waits"; echo 5 > "$T/age-v1.1.0"; run; expect 0 "$A" "up to date: v1.0.0"
-start "bad signature stops the run"; newer 80; echo v1.2.0 > "$T/unsigned"; run; expect 1 "$A" "verification FAILED"
+start "young release is passed over for the one before it"; newer 5; run; expect 0 "$B" "v1.2.0-h1 is verified, but only 5 h old"
+run MIN_RELEASE_AGE_HOURS=0; expect 0 "$C" "updated LiteLLM to v1.2.0-h1"
+start "only a young release: waits"; echo 5 > "$T/age-v1.1.0-h1"; run; expect 0 "$A" "up to date: v1.0.0-h1"
+start "bad signature stops the run"; newer 80; echo v1.2.0-h1 > "$T/unsigned"; run; expect 1 "$A" "verification FAILED"
 claim "pings the failure" grep -q '^http://ping/fail' "$T/http"
-start "running image that fails verification is reported"; echo v1.0.0 > "$T/unsigned"; run; expect 1 "$A" "does not pass verification"
-start "tag without an image is passed over"; echo v1.3.0 >> "$T/tags"; run; expect 0 "$B" "v1.3.0 has no image"
+start "running image that fails verification is reported"; echo v1.0.0-h1 > "$T/unsigned"; run; expect 1 "$A" "does not pass verification"
+start "tag without an image is passed over"; echo v1.3.0-h1 >> "$T/tags"; run; expect 0 "$B" "v1.3.0-h1 has no image"
 start "older releases and pre-releases are never looked at"; run
-claim "$name" absent -E 'verify .*:(v0.9.0|v1.1.0-rc.1|nightly|v1.0.0)' "$T/calls"
-start "v1.10.0 is newer than v1.9.0"; printf 'v1.9.0\nv1.10.0\n' >> "$T/tags"; printf 'v1.9.0 %s\nv1.10.0 %s\n' "$Q" "$C" >> "$T/versions"; echo 90 | tee "$T/age-v1.9.0" > "$T/age-v1.10.0"; run; expect 0 "$C" "updated LiteLLM to v1.10.0"
-start "signed in the future is refused"; echo -48 > "$T/age-v1.1.0"; run; expect 1 "$A" "in the future"
+claim "$name" absent -E 'verify .*:(v0.9.0-h1|v1.1.0-rc.1|nightly|v1.0.0-h1)' "$T/calls"
+start "v1.10.0-h1 is newer than v1.9.0-h1"; printf 'v1.9.0-h1\nv1.10.0-h1\n' >> "$T/tags"; printf 'v1.9.0-h1 %s\nv1.10.0-h1 %s\n' "$Q" "$C" >> "$T/versions"; echo 90 | tee "$T/age-v1.9.0-h1" > "$T/age-v1.10.0-h1"; run; expect 0 "$C" "updated LiteLLM to v1.10.0-h1"
+start "signed in the future is refused"; echo -48 > "$T/age-v1.1.0-h1"; run; expect 1 "$A" "in the future"
 
-start "dry run changes nothing"; run --dry-run; expect 0 "$A" "verified update available: v1.0.0 -> v1.1.0"
+start "dry run changes nothing"; run --dry-run; expect 0 "$A" "verified update available: v1.0.0-h1 -> v1.1.0-h1"
 claim "and stays silent" test ! -s "$T/http"
 start "notify mode only reports"; run MODE=notify; expect 0 "$A" "verified update available"; run MODE=notify
 claim "and reports once per release" test "$(grep -c '^http://notify' "$T/http")" = 1
@@ -160,7 +160,7 @@ run --update-postgres; expect 0 "$B" "updated Postgres" "$Q"
 start "bad Postgres is rolled back"; echo "$Q" > "$T/pgtag"; echo "$Q" > "$T/bad"; run --update-postgres; expect 1 "$A" "went back to $P"
 start "new Postgres major version is refused"; echo "$Q" > "$T/pgtag"; echo "$Q" > "$T/pg18"; run --update-postgres; expect 1 "$A" "new major version"
 
-start "old release warns"; sed -i /v1.1.0/d "$T/tags"; echo 1000 > "$T/age-v1.0.0"; run; expect 0 "$A" "is 41 days old"
+start "old release warns"; sed -i /v1.1.0-h1/d "$T/tags"; echo 1000 > "$T/age-v1.0.0-h1"; run; expect 0 "$A" "is 41 days old"
 start "container that is not on the pinned digest is reported"; echo "$img@$C" > "$T/running"; run
 claim "$name" grep -q "does not run the image" <<<"$out"
 start "bad settings are reported"; run HEALTH_TIMEOUT=0; expect 1 "$A" "at least 1"

@@ -13,15 +13,16 @@
 # timer.
 #
 # Each run:
-#   1. lists the stable releases (vX.Y.Z) newer than the running one. A newer
+#   1. lists the releases (vX.Y.Z-hN: LiteLLM's version, then this
+#      repository's build number) newer than the running one. A newer
 #      version number is the only way forward, so a tag that was moved back
 #      changes nothing;
 #   2. takes the newest one that passes scripts/verify-image.sh (signature by
-#      LiteLLM's release workflow, right release for its tag) and whose
-#      signature is at least MIN_RELEASE_AGE_HOURS old. LiteLLM releases
-#      several times a week; a release still too young is passed over for the
-#      one before it. The wait is what protects against a poisoned release
-#      that is validly signed. A release that fails verification stops the run;
+#      this repository's build workflow on main, right release for its tag)
+#      and whose signature is at least MIN_RELEASE_AGE_HOURS old. One still
+#      too young is passed over for the one before it. The build has already
+#      waited 72 hours after LiteLLM's own release (ci/plan.sh). A release that
+#      fails verification stops the run;
 #   3. MODE=update: checks that the running LiteLLM works, pulls the image,
 #      saves the database, rewrites the digest in the compose file, redeploys,
 #      and tests the new release: right image, database connected, and an
@@ -77,15 +78,15 @@ COMPOSE_FILE=${COMPOSE_FILE:-/opt/stacks/litellm/compose.yaml}
 COMPOSE_PROJECT=${COMPOSE_PROJECT:-litellm}
 CONTAINER=${CONTAINER:-litellm}
 DB_CONTAINER=${DB_CONTAINER:-litellm-db}
-IMAGE=${IMAGE:-ghcr.io/berriai/litellm}
+IMAGE=${IMAGE:-ghcr.io/benheise/hardened-litellm}
 POSTGRES_TAG=${POSTGRES_TAG:-17-alpine}
-RELEASES_URL=${RELEASES_URL:-https://github.com/BerriAI/litellm}
+RELEASES_URL=${RELEASES_URL:-https://github.com/benheise/hardened-litellm}
 MODE=${MODE:-update}
 VERIFY_SCRIPT=${VERIFY_SCRIPT:-/usr/local/lib/litellm/verify-image.sh}
 STATE_DIR=${STATE_DIR:-/var/lib/litellm-updater}
-STALE_DAYS=${STALE_DAYS:-30}
-MIN_RELEASE_AGE_HOURS=${MIN_RELEASE_AGE_HOURS:-72}
-MIN_FREE_GB=${MIN_FREE_GB:-6}
+STALE_DAYS=${STALE_DAYS:-21}
+MIN_RELEASE_AGE_HOURS=${MIN_RELEASE_AGE_HOURS:-24}
+MIN_FREE_GB=${MIN_FREE_GB:-4}
 KEEP_BACKUPS=${KEEP_BACKUPS:-7}
 HEALTH_TIMEOUT=${HEALTH_TIMEOUT:-900}
 
@@ -164,7 +165,7 @@ works_within() { # SECONDS [KIND DIGEST]: it works, and KIND runs DIGEST; at lea
 }
 version_of() { # DIGEST: the release an image was built as
   local v
-  v=$(docker image inspect "$IMAGE@$1" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null | sed -n 's/^LITELLM_RELEASE_TAG=//p')
+  v=$(docker image inspect "$IMAGE@$1" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null | sed -n 's/^HARDENED_VERSION=//p')
   echo "${v:-unknown}"
 }
 
@@ -389,14 +390,14 @@ cur_ver=$(field version "$cur")
 age=$(( (now_s - $(field signed "$cur")) / 86400 ))
 
 tags=$(timeout 120 git ls-remote --tags --refs "$RELEASES_URL" 'v*') || die "cannot list the releases at $RELEASES_URL"
-mapfile -t newer < <(sed -n 's|^[0-9a-f]*[[:space:]]refs/tags/\(v[0-9]*\.[0-9]*\.[0-9]*\)$|\1|p' <<<"$tags" | cat - <(echo "$cur_ver") \
+mapfile -t newer < <(sed -n 's|^[0-9a-f]*[[:space:]]refs/tags/\(v[0-9]*\.[0-9]*\.[0-9]*-h[0-9]*\)$|\1|p' <<<"$tags" | cat - <(echo "$cur_ver") \
   | sort -urV | sed "/^${cur_ver//./\\.}\$/,\$d" | head -25)
 want="" want_ver=""
 for v in "${newer[@]}"; do
   rc=0
   got=$("$VERIFY_SCRIPT" "$IMAGE:$v") || rc=$?
   if (( rc == 3 )); then log "$v has no image (yet)"; continue; fi
-  (( rc == 0 )) || die "verification FAILED for $IMAGE:$v; nothing was changed. If this repeats, read https://docs.litellm.ai/blog and LiteLLM's GitHub issues before updating by hand"
+  (( rc == 0 )) || die "verification FAILED for $IMAGE:$v; nothing was changed. If this repeats, look at $RELEASES_URL/actions before updating by hand"
   d=$(field digest "$got") signed=$(field signed "$got")
   if grep -q "^$d " "$skip" 2>/dev/null; then log "$v failed or was rolled back here before; passing it over (listed in $skip)"; continue; fi
   (( signed <= now_s + 3600 )) || die "$v was signed in the future ($(date -u -d "@$signed" +%FT%RZ)); check this host's clock"
@@ -410,7 +411,7 @@ done
 
 if [[ -z "$want" ]]; then
   if (( STALE_DAYS > 0 && age > STALE_DAYS )); then
-    msg="WARNING: LiteLLM $cur_ver is $age days old and no newer release is due (limit $STALE_DAYS days)"
+    msg="WARNING: LiteLLM $cur_ver is $age days old and no newer one is due (limit $STALE_DAYS days). Images are rebuilt weekly, so the build has probably stopped: $RELEASES_URL/actions"
     if [[ "$action" == dry-run ]]; then log "$msg"; else notify_once stale "$(( now_s / 604800 ))" "$msg"; fi
   fi
   if [[ "$action" != dry-run ]] && ! works_within 120; then die "LiteLLM $cur_ver runs but does not work; see: docker logs $CONTAINER"; fi

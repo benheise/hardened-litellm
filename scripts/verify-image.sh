@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
-# Verify a published LiteLLM image before deploying it.
+# Verify an image before it is deployed or built on.
 #
-#   scripts/verify-image.sh IMAGE:vX.Y.Z | IMAGE@sha256:DIGEST
+#   scripts/verify-image.sh IMAGE:TAG | IMAGE@sha256:DIGEST
+#
+# IMAGE is one of
+#   ghcr.io/benheise/hardened-litellm   this repository's image (the updater)
+#   ghcr.io/berriai/litellm             LiteLLM's own image, which this one is
+#   docker.io/litellm/litellm           built from (CI)
 #
 # Checks that the multi-platform index
-#   - has a keyless cosign signature made by LiteLLM's release workflow
-#     (BerriAI/project-releaser, release.yml, on main), recorded in Sigstore's
-#     transparency log;
+#   - has a keyless cosign signature made by the release workflow of that
+#     image's project, recorded in Sigstore's transparency log;
 #   - is not a build known to be malicious;
 #   - contains linux/arm64 and linux/amd64 images, all built as the same
 #     release, and as the release that the tag names: a tag that was moved to
@@ -16,11 +20,11 @@
 # this script accepts no key.
 #
 # A signature proves who built an image, not that it is harmless: a release
-# workflow that was broken into signs what it is told to. The waiting time in
-# litellm-update.sh is there for that case.
+# workflow that was broken into signs what it is told to. The waiting times in
+# ci/plan.sh and litellm-update.sh are there for that case.
 #
 # Prints on success (stdout):  digest sha256:...
-#                              version vX.Y.Z
+#                              version v...
 #                              signed EPOCH     (from the transparency log)
 # Exit status: 0 verified, 1 refused, 2 usage or missing tool, 3 no such image.
 #
@@ -30,9 +34,9 @@
 # Needs: docker (buildx), cosign 3.x, jq.
 set -euo pipefail
 
-IDENTITY=https://github.com/BerriAI/project-releaser/.github/workflows/release.yml@refs/heads/main
 ISSUER=https://token.actions.githubusercontent.com
-# v1.107.0 of 2026-10-21, docs.litellm.ai/blog/security-incident-oct-21-2026
+OWN=ghcr.io/benheise/hardened-litellm
+# LiteLLM v1.107.0 of 2026-10-21, docs.litellm.ai/blog/security-incident-oct-21-2026
 BAD_DIGESTS="sha256:1bbcb1443bc962e45f5aad53fe3d2c30600e0379715fb6c664cdd3ac126c339e"
 
 ref=${1:?usage: verify-image.sh IMAGE:TAG or IMAGE@sha256:DIGEST}
@@ -55,6 +59,15 @@ case "$ref" in
     ;;
 esac
 [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || refuse "could not resolve it to a digest"
+case "$image" in
+  "$OWN")
+    IDENTITY=https://github.com/benheise/hardened-litellm/.github/workflows/build.yml@refs/heads/main
+    name=HARDENED_VERSION pattern='^v[0-9]+\.[0-9]+\.[0-9]+-h[0-9]+$' ;;
+  ghcr.io/berriai/litellm | docker.io/litellm/litellm)
+    IDENTITY=https://github.com/BerriAI/project-releaser/.github/workflows/release.yml@refs/heads/main
+    name=LITELLM_RELEASE_TAG pattern='^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$' ;;
+  *) refuse "no signer is known for $image" ;;
+esac
 for bad in $BAD_DIGESTS; do [[ "$digest" != "$bad" ]] || refuse "$digest is a known malicious build"; done
 
 trust=(--certificate-identity "$IDENTITY" --certificate-oidc-issuer "$ISSUER")
@@ -72,10 +85,10 @@ images=$(docker buildx imagetools inspect "$image@$digest" --format '{{json .Ima
 for arch in arm64 amd64; do
   jq -e --arg p "linux/$arch" 'has($p)' <<<"$images" >/dev/null || refuse "it has no linux/$arch image"
 done
-version=$(jq -r '[to_entries[] | select(.key | startswith("linux/")) | [.value.config.Env[]? | select(startswith("LITELLM_RELEASE_TAG="))][0] // "none"]
+version=$(jq -r --arg n "$name=" '[to_entries[] | select(.key | startswith("linux/")) | [.value.config.Env[]? | select(startswith($n))][0] // "none"]
   | unique | join(",")' <<<"$images")
-version=${version//LITELLM_RELEASE_TAG=/}
-[[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$ ]] || refuse "its images don't name one release (${version:-none})"
+version=${version//$name=/}
+[[ "$version" =~ $pattern ]] || refuse "its images don't name one release (${version:-none})"
 [[ -z "$want_version" || "$want_version" == "$version" ]] || refuse "the tag says $want_version but the image was built as $version"
 
 echo "digest $digest"

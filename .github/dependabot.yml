@@ -1,0 +1,12 @@
+version: 2
+updates:
+  # Keeps the SHA-pinned actions current (Dependabot updates the pin and the
+  # version comment together). One pull request per action: a grouped update
+  # is blocked as a whole when a single action needs a workflow change first
+  # (for example a new endpoint in a job's egress allow-list).
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7

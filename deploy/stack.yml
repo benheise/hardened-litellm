@@ -11,15 +11,12 @@ name: litellm
 
 services:
   litellm:
-    # v1.114.2 when this file was written; the updater rewrites the digest.
-    # `sudo litellm-update.sh --status` prints the version that runs.
-    image: ghcr.io/berriai/litellm@sha256:bbd6a42197374609fba9da8ca2e4a48d96cae2c60662d94ecd4627fe3481bec3
+    # This repository's image. install.sh puts in the digest that it verified,
+    # and the updater rewrites it. `sudo litellm-update.sh --status` prints the
+    # version that runs.
+    image: ghcr.io/benheise/hardened-litellm@REPLACE_WITH_DIGEST
     container_name: litellm
     restart: unless-stopped
-    # start.sh reads the keys from files, then runs the image's own entrypoint.
-    # That way no key shows up in "docker inspect" or in this file.
-    entrypoint: ["/bin/sh", "/etc/litellm/start.sh"]
-    command: ["--config", "/etc/litellm/config.yaml", "--port", "4000"]
     user: "65532:65532"
     read_only: true
     tmpfs:
@@ -43,7 +40,7 @@ services:
       # LiteLLM downloads its current model price list (data, not code) from
       # GitHub when it starts. Leave that on: a request to a model without a
       # known price counts as free, so budgets don't stop it. The list inside
-      # v1.114.2 lacks Claude Sonnet 5.6 and Opus 5.6, for example. To allow no
+      # LiteLLM v1.114.2 lacks Claude Sonnet 5.6 and Opus 5.6, for example. To allow no
       # such download: LITELLM_OFFLINE_MODE: "true".
       LITELLM_TELEMETRY_DISABLED: "true"
       LITELLM_MIGRATION_DIR: /tmp/litellm-migrations   # the root filesystem is read-only
@@ -54,8 +51,7 @@ services:
       NO_SWAGGER: "True"
     volumes:
       - ./config.yaml:/etc/litellm/config.yaml:ro
-      - ./start.sh:/etc/litellm/start.sh:ro
-      # One file per variable, named after it: LITELLM_MASTER_KEY, ANTHROPIC_API_KEY...
+      # Read by image/start.py. One file per variable, named after it: LITELLM_MASTER_KEY, ANTHROPIC_API_KEY...
       - ./secrets/litellm:/run/secrets/litellm:ro
     ports:
       # Explicit IPv4 addresses only: a bare "4000:4000" listens on every

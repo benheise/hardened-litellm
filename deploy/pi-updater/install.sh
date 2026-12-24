@@ -12,7 +12,7 @@
 #   3. installs litellm-update.sh, verify-image.sh and the settings file
 #      /etc/litellm-updater.env
 #   4. with no stack in --dir yet: makes the secrets, asks for your provider
-#      keys, verifies the pinned release and starts it. A stack that is there
+#      keys, verifies the newest release and starts it. A stack that is there
 #      already is kept as it is.
 #   5. runs the updater once, then enables its daily timer
 #
@@ -26,10 +26,8 @@
 #   --dir PATH          folder for the stack (default /opt/stacks/litellm)
 #   --lan-ip ADDR       also publish port 4000 on this IPv4 address of the host
 #                       (default: this machine only). New stack only.
-#   --image NAME        registry path: ghcr.io/berriai/litellm (default) or
-#                       docker.io/litellm/litellm. Same images. New stack only.
 #   --mode MODE         update (default) or notify: only report a new release
-#   --soak-hours N      install a release only once it is N hours old (default 72)
+#   --soak-hours N      install a release only once it is N hours old (default 24)
 #   --update-time HH:MM when the daily check runs (default 06:15)
 #   --notify URL        ntfy-style URL that gets a message after each update,
 #                       warning and failure
@@ -53,9 +51,10 @@ cosign_sha256() {
 CONF=/etc/litellm-updater.env
 UPDATER=/usr/local/sbin/litellm-update.sh
 LIB=/usr/local/lib/litellm
+REPO_URL=https://github.com/benheise/hardened-litellm
 UNITS=/etc/systemd/system
 
-DIR=/opt/stacks/litellm YES=0 TIMER=1 IMAGE=ghcr.io/berriai/litellm
+DIR=/opt/stacks/litellm YES=0 TIMER=1 IMAGE=ghcr.io/benheise/hardened-litellm
 LAN_IP="" MODE="" SOAK="" UPDATE_TIME="" NOTIFY="" PING="" SET_KEY=""
 args=("$@")
 while [ $# -gt 0 ]; do
@@ -63,7 +62,6 @@ while [ $# -gt 0 ]; do
     --set-key) SET_KEY=${2:?--set-key needs a name such as ANTHROPIC_API_KEY}; shift 2 ;;
     --dir) DIR=${2:?--dir needs a value}; shift 2 ;;
     --lan-ip) LAN_IP=${2:?--lan-ip needs an address}; shift 2 ;;
-    --image) IMAGE=${2:?--image needs a value}; shift 2 ;;
     --mode) MODE=${2:?--mode needs update or notify}; shift 2 ;;
     --soak-hours) SOAK=${2:?--soak-hours needs a number}; shift 2 ;;
     --update-time) UPDATE_TIME=${2:?--update-time needs HH:MM}; shift 2 ;;
@@ -123,7 +121,6 @@ conf_set() { # KEY VALUE: replace the line, or its commented example, or append
 case "$DIR" in *[[:space:]]*) die "--dir must not contain spaces" ;; /*) ;; *) die "--dir must be an absolute path" ;; esac
 DIR=${DIR%/}
 [ -n "$DIR" ] || die "--dir must not be /"
-case "$IMAGE" in ghcr.io/berriai/litellm | docker.io/litellm/litellm) ;; *) die "--image takes ghcr.io/berriai/litellm or docker.io/litellm/litellm" ;; esac
 [ -z "$LAN_IP" ] || is_ipv4 "$LAN_IP" || die "--lan-ip takes an IPv4 address"
 [ "$LAN_IP" != 0.0.0.0 ] || die "--lan-ip 0.0.0.0 would open LiteLLM on every interface; give the host's LAN address"
 case "$MODE" in "" | update | notify) ;; *) die "--mode takes update or notify" ;; esac
@@ -176,7 +173,7 @@ case "$(uname -m)" in
   *) die "unsupported CPU '$(uname -m)'. LiteLLM is built for arm64 and amd64 (a 64-bit OS is needed on a Raspberry Pi)." ;;
 esac
 SRC=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
-for f in deploy/stack.yml deploy/config.yaml deploy/start.sh scripts/verify-image.sh deploy/pi-updater/litellm-update.sh \
+for f in deploy/stack.yml deploy/config.yaml scripts/verify-image.sh deploy/pi-updater/litellm-update.sh \
   deploy/pi-updater/litellm-update.service deploy/pi-updater/litellm-update.timer deploy/pi-updater/litellm-updater.env.example; do
   [ -f "$SRC/$f" ] || die "$SRC/$f is missing. Run this script from the complete folder."
 done
@@ -238,7 +235,7 @@ mem=$(awk '/^MemTotal/ {print int($2 / 1024)}' /proc/meminfo)
 if [ "$NEW" = 1 ]; then
   root=$(docker info --format '{{.DockerRootDir}}')
   free=$(df -Pk "$root" | awk 'NR == 2 {print int($4 / 1048576)}')
-  [ "$free" -ge 6 ] || die "only $free GB free on the disk with $root. The images need about 4.5 GB, and an update keeps two releases."
+  [ "$free" -ge 5 ] || die "only $free GB free on the disk with $root. The images need about 2.5 GB, and an update keeps two releases."
   ok "$mem MB memory, $free GB free disk"
   for c in litellm litellm-db; do
     ! docker inspect "$c" >/dev/null 2>&1 || die "a container named $c exists, but not from $FILE. Remove or rename it first."
@@ -266,10 +263,8 @@ else install -m 0600 "$SRC/deploy/pi-updater/litellm-updater.env.example" "$CONF
 chmod 0600 "$CONF"
 conf_set COMPOSE_FILE "$FILE"
 if [ "$NEW" = 0 ]; then
-  IMAGE=$(sed -n 's/^ *image: *\(ghcr\.io\/berriai\/litellm\|docker\.io\/litellm\/litellm\)@sha256:.*/\1/p' "$FILE" | head -1)
-  [ -n "$IMAGE" ] || die "$FILE does not pin LiteLLM as ghcr.io/berriai/litellm@sha256:<digest> or docker.io/litellm/litellm@sha256:<digest>."
+  grep -q "^ *image: $IMAGE@sha256:" "$FILE" || die "$FILE does not run $IMAGE. A stack made by the first version of this setup runs LiteLLM's own image: see \"Moving from the first version\" in README.md."
 fi
-[ "$IMAGE" = ghcr.io/berriai/litellm ] && [ -z "$(conf_get IMAGE)" ] || conf_set IMAGE "$IMAGE"
 [ -z "$MODE" ] || conf_set MODE "$MODE"
 [ -z "$SOAK" ] || conf_set MIN_RELEASE_AGE_HOURS "$SOAK"
 [ -z "$NOTIFY" ] || conf_set NOTIFY_URL "$NOTIFY"
@@ -278,11 +273,12 @@ ok "$UPDATER and $LIB/verify-image.sh"
 
 # ------------------------------------------------------------------- new stack
 if [ "$NEW" = 1 ]; then
-  step "Verifying the pinned release"
-  digest=$(sed -n 's|^ *image: ghcr.io/berriai/litellm@\(sha256:[0-9a-f]\{64\}\)$|\1|p' "$SRC/deploy/stack.yml")
-  [ -n "$digest" ] || die "deploy/stack.yml does not pin LiteLLM."
-  got=$("$LIB/verify-image.sh" "$IMAGE@$digest") || die "the pinned image was not accepted (see above). No container was started."
-  ok "LiteLLM $(sed -n 's/^version //p' <<<"$got"): signed by LiteLLM's release workflow on $(date -d "@$(sed -n 's/^signed //p' <<<"$got")" +%F)"
+  step "Verifying the newest release"
+  ver=$(timeout 60 git ls-remote --tags --refs "$REPO_URL" 'v*' | sed -n 's|.*refs/tags/\(v[0-9]*\.[0-9]*\.[0-9]*-h[0-9]*\)$|\1|p' | sort -V | tail -1)
+  [ -n "$ver" ] || die "no release found at $REPO_URL. The first build may still be running: $REPO_URL/actions"
+  got=$("$LIB/verify-image.sh" "$IMAGE:$ver") || die "the image was not accepted (see above). No container was started."
+  digest=$(sed -n 's/^digest //p' <<<"$got")
+  ok "$ver: signed by this repository's build workflow on $(date -d "@$(sed -n 's/^signed //p' <<<"$got")" +%F)"
 
   step "Setting up $DIR"
   install -d -m 0755 "$DIR"
@@ -301,10 +297,9 @@ if [ "$NEW" = 1 ]; then
     for k in ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY; do ask_key "$k" || true; done
   fi
   install -m 0644 "$SRC/deploy/config.yaml" "$DIR/config.yaml"
-  install -m 0644 "$SRC/deploy/start.sh" "$DIR/start.sh"
   { echo COMPOSE_PROJECT_NAME=litellm; [ -z "$LAN_IP" ] || echo "LITELLM_LAN_IP=$LAN_IP"; } >"$DIR/.env"
   t=$(mktemp)
-  sed "s|ghcr.io/berriai/litellm@|$IMAGE@|" "$SRC/deploy/stack.yml" >"$t"
+  sed "s|$IMAGE@REPLACE_WITH_DIGEST|$IMAGE@$digest|" "$SRC/deploy/stack.yml" >"$t"
   if [ -n "$LAN_IP" ]; then
     # shellcheck disable=SC2016  # the ${...} belongs to compose
     sed -i 's|^\( *\)# - "${LITELLM_LAN_IP:|\1- "${LITELLM_LAN_IP:|' "$t"
@@ -312,7 +307,7 @@ if [ "$NEW" = 1 ]; then
     grep -q '^ *- "${LITELLM_LAN_IP:' "$t" || die "deploy/stack.yml has no LAN port line to switch on."
   fi
 
-  step "Starting it (the images are about 1 GB to download)"
+  step "Starting it (the images are about 600 MB to download)"
   # The compose file goes in place last: until then a new run starts over.
   docker compose -p litellm --project-directory "$DIR" -f "$t" pull -q || die "could not download the images. Run this again."
   install -m 0644 "$t" "$FILE"
@@ -376,6 +371,6 @@ echo "  Admin page:   the same address with /ui, user \"admin\", password = the 
 echo "                sudo cat $SECRETS/litellm/LITELLM_MASTER_KEY"
 echo "  Save now:     copy the files in $SECRETS to your password manager. The backups"
 echo "                hold the database, not these."
-echo "  Settings:     $CONF (mode $(conf_get MODE), releases install once $(conf_get MIN_RELEASE_AGE_HOURS | grep . || echo 72) h old)"
+echo "  Settings:     $CONF (mode $(conf_get MODE), releases install once $(conf_get MIN_RELEASE_AGE_HOURS | grep . || echo 24) h old)"
 echo "  Update now:   sudo litellm-update.sh        (--dry-run changes nothing)"
 echo "  Results:      journalctl -u litellm-update.service"
