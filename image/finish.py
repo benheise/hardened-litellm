@@ -8,6 +8,8 @@ import sys
 
 for top in ("/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/local/bin"):
     real = os.path.realpath(top)
+    if not os.path.isdir(real):
+        continue
     for name in os.listdir(real):
         path = os.path.join(real, name)
         if os.path.islink(path) and os.path.basename(os.readlink(path)) == "busybox":
