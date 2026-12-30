@@ -1,0 +1,36 @@
+name: install
+
+# Runs the installer the way a user does, with the published images and their
+# real signatures: a new stack, and a move from the first version. Publishes nothing.
+on:
+  push:
+    branches: ["**"]
+    paths: ["deploy/**", "scripts/**", "ci/test-install.sh", ".github/workflows/install.yml"]
+  schedule:
+    - cron: "41 11 * * 1" # Mondays: do the newest images still install?
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: install-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  install:
+    name: ${{ matrix.from }} (${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        from: [new, move]
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # the first version
+      - run: ci/test-install.sh ${{ matrix.from }}

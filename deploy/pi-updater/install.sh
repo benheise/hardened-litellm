@@ -14,7 +14,9 @@
 #   4. with no stack in --dir yet: makes the secrets, asks for your provider
 #      keys, verifies the newest release and starts it, behind a proxy that
 #      connects only to the hosts in egress-allow.txt. A stack that is there
-#      already is kept as it is (but see --egress).
+#      already is kept as it is (but see --egress). One made by the first
+#      version of this setup, which ran LiteLLM's own image, is moved to this
+#      version after asking: keys, budgets and database stay.
 #   5. adds Open WebUI, the chat page: verifies its newest release, makes it a
 #      LiteLLM key with its own budget, and an administrator account
 #   6. runs the updater once, then enables its daily timer
@@ -68,8 +70,9 @@ UNITS=/etc/systemd/system
 
 WEBUI_IMAGE=ghcr.io/benheise/hardened-open-webui
 EGRESS_IMAGE=ghcr.io/benheise/hardened-egress
+FIRST_IMAGE=ghcr.io/berriai/litellm # what the first version of this setup ran
 DIR=/opt/stacks/litellm YES=0 TIMER=1 IMAGE=ghcr.io/benheise/hardened-litellm
-EGRESS=0 WEBUI="" WEBUI_LAN_IP="" WEBUI_BUDGET=10
+EGRESS=0 FIRST=0 WEBUI="" WEBUI_LAN_IP="" WEBUI_BUDGET=10
 LAN_IP="" MODE="" SOAK="" UPDATE_TIME="" NOTIFY="" PING="" SET_KEY=""
 args=("$@")
 while [ $# -gt 0 ]; do
@@ -281,7 +284,15 @@ ok "$(cosign version 2>/dev/null | sed -n 's/^GitVersion:[[:space:]]*/cosign /p'
 
 step "Checking this machine"
 NEW=1
-if [ -e "$FILE" ]; then NEW=0; ok "keeping the stack in $DIR"; fi
+if [ -e "$FILE" ]; then
+  NEW=0
+  if grep -q "^ *image: $IMAGE@sha256:" "$FILE"; then ok "keeping the stack in $DIR"
+  elif grep -Eq "^ *image: $FIRST_IMAGE@sha256:[0-9a-f]{64} *\$" "$FILE"; then
+    note "$DIR has the first version of this setup, which runs LiteLLM's own image."
+    ask "Move it to the hardened image, behind the egress proxy? (keys, budgets and database stay)" || die "nothing was changed. This version's updater can't look after the first version."
+    FIRST=1 EGRESS=1
+  else die "$FILE runs neither $IMAGE nor $FIRST_IMAGE, pinned by digest. Nothing was changed."; fi
+fi
 # Raspberry Pi OS can boot with the memory controller off. Docker then ignores
 # every memory limit, and says so only in "docker info".
 if grep -qi "no memory limit support" <<<"$(docker info 2>/dev/null)"; then
@@ -311,9 +322,13 @@ if [ "$NEW" = 1 ]; then
 elif [ -n "$LAN_IP" ]; then warn "--lan-ip is ignored: the ports are set in the existing stack."
 fi
 # Open WebUI: part of a new stack unless --no-webui; added to an existing one only with --webui.
-[ -n "$WEBUI" ] || WEBUI=$NEW
+# WEBUI_PENDING: a new stack stopped before Open WebUI was added.
+if [ -z "$WEBUI" ]; then
+  WEBUI=$NEW
+  if grep -q '^WEBUI_PENDING=1' "$DIR/.env" 2>/dev/null; then WEBUI=1; fi
+fi
 if [ "$WEBUI" = 1 ] && [ "$NEW" = 0 ]; then
-  grep -q '^  open-webui:' "$FILE" || die "$FILE has no open-webui service; copy it from deploy/stack.yml first, with its networks and volume."
+  [ "$EGRESS" = 1 ] || grep -q '^  open-webui:' "$FILE" || die "$FILE has no open-webui service; copy it from deploy/stack.yml first, with its networks and volume."
   if grep -q '^COMPOSE_PROFILES=.*webui' "$DIR/.env" 2>/dev/null; then WEBUI=0; ok "keeping Open WebUI as it is"; fi
 fi
 if [ "$WEBUI" = 1 ]; then
@@ -336,9 +351,6 @@ if [ -e "$CONF" ]; then ok "keeping the settings in $CONF"
 else install -m 0600 "$SRC/deploy/pi-updater/litellm-updater.env.example" "$CONF"; ok "settings in $CONF"; fi
 chmod 0600 "$CONF"
 conf_set COMPOSE_FILE "$FILE"
-if [ "$NEW" = 0 ]; then
-  grep -q "^ *image: $IMAGE@sha256:" "$FILE" || die "$FILE does not run $IMAGE. A stack made by the first version of this setup runs LiteLLM's own image: see \"Moving from the first version\" in README.md."
-fi
 [ -z "$MODE" ] || conf_set MODE "$MODE"
 [ -z "$SOAK" ] || conf_set MIN_RELEASE_AGE_HOURS "$SOAK"
 [ -z "$NOTIFY" ] || conf_set NOTIFY_URL "$NOTIFY"
@@ -370,7 +382,7 @@ if [ "$NEW" = 1 ]; then
   fi
   install -m 0644 "$SRC/deploy/config.yaml" "$DIR/config.yaml"
   install -m 0644 "$SRC/deploy/egress-allow.txt" "$DIR/egress-allow.txt"
-  { echo COMPOSE_PROJECT_NAME=litellm; gateway_mode; [ -z "$LAN_IP" ] || echo "LITELLM_LAN_IP=$LAN_IP"; } >"$DIR/.env"
+  { echo COMPOSE_PROJECT_NAME=litellm; gateway_mode; [ -z "$LAN_IP" ] || echo "LITELLM_LAN_IP=$LAN_IP"; [ "$WEBUI" = 0 ] || echo WEBUI_PENDING=1; } >"$DIR/.env"
   t=$(mktemp)
   sed "s|$IMAGE@REPLACE_WITH_DIGEST|$IMAGE@$digest|; s|$EGRESS_IMAGE@REPLACE_WITH_DIGEST|$EGRESS_IMAGE@$egress_digest|" "$SRC/deploy/stack.yml" >"$t"
   if [ -n "$LAN_IP" ]; then
@@ -401,20 +413,40 @@ if [ "$NEW" = 0 ] && ! grep -q '^  egress:' "$FILE"; then
     note "compose.yaml is replaced by this version's. Changes of your own in it are lost, except the releases, the LAN addresses and what is in .env."
     ask "Continue? (chat and API are down for a minute or two)" || die "nothing was changed."
     newest "$EGRESS_IMAGE" egress-
+    egress_digest=$digest
     t=$(mktemp)
     pg_new=$(pin postgres "$SRC/deploy/stack.yml") pg_now=$(pin postgres "$FILE") llm_now=$(pin "$IMAGE" "$FILE") web_now=$(pin "$WEBUI_IMAGE" "$FILE")
-    [ -n "$pg_new" ] && [ -n "$pg_now" ] && [ -n "$llm_now" ] || die "cannot read the releases in $FILE; nothing was changed."
-    sed "s|$IMAGE@REPLACE_WITH_DIGEST|$IMAGE@$llm_now|; s|$EGRESS_IMAGE@REPLACE_WITH_DIGEST|$EGRESS_IMAGE@$digest|; s|postgres@$pg_new|postgres@$pg_now|; s|$WEBUI_IMAGE@REPLACE_WITH_DIGEST|$WEBUI_IMAGE@${web_now:-REPLACE_WITH_DIGEST}|" \
+    if [ "$FIRST" = 1 ]; then
+      newest "$IMAGE" ""
+      llm_now=$digest
+      # An older LiteLLM can't use a newer one's database.
+      had=$(docker run --rm --network none --entrypoint python "$FIRST_IMAGE@$(pin "$FIRST_IMAGE" "$FILE")" -c 'from importlib.metadata import version; print(version("litellm"))') ||
+        die "cannot tell which LiteLLM version runs now; the stack was not changed."
+      new=${ver#v} new=${new%-h*}
+      [ "$(printf '%s\n' "$had" "$new" | sort -V | tail -1)" = "$new" ] || die "LiteLLM $had runs now, and the newest hardened image has $new. Run this again when a newer one is out; the stack was not changed."
+      ok "LiteLLM $had now, $new after the move"
+      note "downloading it (about 460 MB)"
+      docker pull -q "$IMAGE@$llm_now" >/dev/null || die "could not download the image; the stack was not changed."
+    fi
+    [ -n "$pg_new" ] && [ -n "$pg_now" ] && [ -n "$llm_now" ] || die "cannot read the releases in $FILE; the stack was not changed."
+    sed "s|$IMAGE@REPLACE_WITH_DIGEST|$IMAGE@$llm_now|; s|$EGRESS_IMAGE@REPLACE_WITH_DIGEST|$EGRESS_IMAGE@$egress_digest|; s|postgres@$pg_new|postgres@$pg_now|; s|$WEBUI_IMAGE@REPLACE_WITH_DIGEST|$WEBUI_IMAGE@${web_now:-REPLACE_WITH_DIGEST}|" \
       "$SRC/deploy/stack.yml" >"$t"
     for name in LITELLM_LAN_IP WEBUI_LAN_IP; do
       if grep -q "^ *- \"\${$name:" "$FILE"; then lan_line "$name" "$t"; fi
     done
-    docker pull -q "$EGRESS_IMAGE@$digest" >/dev/null || die "could not download the proxy; nothing was changed."
+    docker pull -q "$EGRESS_IMAGE@$egress_digest" >/dev/null || die "could not download the proxy; the stack was not changed."
     old=$DIR/before-egress
     [ ! -e "$old" ] || die "$old is left from an earlier attempt. Look at it, move it away, and run this again."
     install -d -m 0700 "$old"
     cp -p "$FILE" "$DIR/config.yaml" "$old/"
     [ ! -e "$DIR/.env" ] || cp -p "$DIR/.env" "$old/"
+    if [ "$FIRST" = 1 ]; then
+      # The new release changes the database's layout, so going back needs a copy.
+      { docker compose -p litellm -f "$FILE" up -d --wait db >/dev/null 2>&1 &&
+        docker exec litellm-db pg_dump -U litellm -Fc litellm >"$old/litellm.dump" && [ -s "$old/litellm.dump" ]; } ||
+        { rm -rf "$old"; die "could not save the database (docker logs litellm-db shows why); the stack was not changed."; }
+      ok "database saved to $old/litellm.dump"
+    fi
     own_list=1
     [ -e "$DIR/egress-allow.txt" ] || { own_list=0; install -m 0644 "$SRC/deploy/egress-allow.txt" "$DIR/egress-allow.txt"; }
     if grep -Eq '^[[:space:]]*(- *)?"?api_base' "$DIR/config.yaml"; then
@@ -436,6 +468,13 @@ if [ "$NEW" = 0 ] && ! grep -q '^  egress:' "$FILE"; then
       cat "$old/compose.yaml" >"$FILE"
       cat "$old/config.yaml" >"$DIR/config.yaml"
       [ "$own_list" = 1 ] || rm -f "$DIR/egress-allow.txt"
+      if [ "$FIRST" = 1 ]; then
+        { docker compose -p litellm -f "$FILE" up -d --wait db >/dev/null 2>&1 &&
+          docker exec litellm-db dropdb -U litellm --force litellm &&
+          docker exec litellm-db createdb -U litellm litellm &&
+          docker exec -i litellm-db pg_restore -U litellm -d litellm --exit-on-error <"$old/litellm.dump"; } ||
+          die "$1 AND the database could not be put back. The old files and database are in $old."
+      fi
       docker compose -p litellm -f "$FILE" up -d >/dev/null 2>&1 || die "$1 AND the old setup could not be started again. Its files are in $old."
       rm -rf "$old"
       die "$1 The old setup is back."
@@ -447,6 +486,11 @@ if [ "$NEW" = 0 ] && ! grep -q '^  egress:' "$FILE"; then
     docker compose -p litellm -f "$FILE" up -d >/dev/null 2>&1 || go_back "the new setup could not be started."
     { wait_until_works litellm && wait_until_works egress; } || go_back "LiteLLM did not work behind the proxy."
     if [ -n "$web_now" ] && grep -q '^COMPOSE_PROFILES=.*webui' "$DIR/.env" 2>/dev/null; then wait_until_works webui || go_back "Open WebUI did not work with the new setup."; fi
+    if [ "$FIRST" = 1 ]; then
+      # The old updater's notes name releases of the other image.
+      state=$(conf_get STATE_DIR); state=${state:-/var/lib/litellm-updater}
+      for f in "$state/previous" "$state/skip" "$state/pending" "$DIR/start.sh"; do [ ! -e "$f" ] || mv "$f" "$old/"; done
+    fi
     ok "LiteLLM works behind the proxy. Allowed hosts: $DIR/egress-allow.txt. The old files are in $old"
   fi
 elif [ "$EGRESS" = 1 ]; then ok "the egress proxy is part of the stack"
@@ -488,7 +532,7 @@ PY
   fi
   note "downloading it (about 220 MB)"
   docker pull -q "$WEBUI_IMAGE@$digest" >/dev/null || die "could not download Open WebUI. Run this again with --webui."
-  env=$(grep -vE '^(WEBUI_LAN_IP|WEBUI_ORIGINS|COMPOSE_PROFILES)=' "$DIR/.env" 2>/dev/null || true)
+  env=$(grep -vE '^(WEBUI_PENDING|WEBUI_LAN_IP|WEBUI_ORIGINS|COMPOSE_PROFILES)=' "$DIR/.env" 2>/dev/null || true)
   cat "$t" >"$FILE"
   rm -f "$t"
   # The profile is what switches it on, so it goes last.

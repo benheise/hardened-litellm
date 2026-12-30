@@ -174,13 +174,13 @@ This replaces `compose.yaml` with the current one, keeping the releases, your LA
 
 ## Moving from the first version
 
-The first version of this setup ran LiteLLM's own image. To keep its database and keys, in `/opt/stacks/litellm/compose.yaml`:
+The first version of this setup ran LiteLLM's own image. The installer recognises it and moves it, after asking:
 
-1. delete the `entrypoint:` line and the `./start.sh:` line;
-2. change the `image:` line of `litellm` to `ghcr.io/benheise/hardened-litellm@sha256:...`, with the digest that `scripts/verify-image.sh ghcr.io/benheise/hardened-litellm:<newest tag>` prints;
-3. delete `/etc/litellm-updater.env`, run `sudo docker compose up -d` in that folder, then the installer.
+```sh
+git pull && sudo bash deploy/pi-updater/install.sh
+```
 
-Then run the installer with `--egress`, as above, and with `--webui` to add Open WebUI.
+Your keys, budgets, database and `config.yaml` stay. It saves the database first, and if LiteLLM doesn't work afterwards, it puts back the old setup and the saved database. LiteLLM is down for a few minutes. Your own changes to `compose.yaml` are lost, except the LAN address; the old files stay in `/opt/stacks/litellm/before-egress`. Add `--webui` to get Open WebUI in the same run.
 
 ## Restoring by hand
 
@@ -220,4 +220,6 @@ The whole stack was also installed with `install.sh` in an amd64 sandbox, with a
 
 Before the LiteLLM image was rebuilt, the installer and updater were also run with LiteLLM's own images in an amd64 sandbox: an update killed halfway, a release made to crash at start, `--rollback`, and Postgres 17.11 to 17.12.
 
-**Not tested:** a real Pi; the systemd timer (checked with `systemd-analyze verify` only); a real provider request; notifications to a real endpoint. The signatures of the published images are checked by the workflow that publishes them, with the same script that runs on the Pi.
+`ci/test-install.sh` runs the installer itself with the published images and their real signatures on amd64 and arm64 machines, after each change to it and weekly: a new stack, a move from the first version, a move that fails and goes back, and the updater as its systemd service.
+
+**Not tested:** a real Pi; a real provider request; notifications to a real endpoint. The signatures of the published images are checked by the workflow that publishes them, with the same script that runs on the Pi.
