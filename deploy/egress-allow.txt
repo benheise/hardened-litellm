@@ -14,6 +14,8 @@
 api.anthropic.com
 api.openai.com
 generativelanguage.googleapis.com   # Gemini
+api.deepinfra.com
+*.tinfoil.sh                        # Tinfoil's own servers; its customers' are under tinfoil.dev
 
 # LiteLLM's price list. Without it, a new model has no price and budgets don't
 # count it. Anyone can publish files here, so it lets LiteLLM read from

@@ -17,7 +17,7 @@ cleanup() {
   local rc=$?
   (( rc == 0 )) || docker logs --tail 60 litellm 2>&1 || true
   (( rc == 0 )) || docker logs --tail 20 litellm-egress 2>&1 || true
-  docker rm -f smoke-provider >/dev/null 2>&1 || true
+  docker rm -f smoke-provider smoke-tinfoil >/dev/null 2>&1 || true
   compose down -v >/dev/null 2>&1 || true
   priv rm -rf "$t"
 }
@@ -73,9 +73,10 @@ done
 (( i < 12 )) || fail "the budget did not stop requests"
 ok "a spent budget stops requests"
 
-# A stand-in for a model server at home: it answers with what it was sent.
-docker run -d --name smoke-provider --network egress --entrypoint python "$image" -c '
-import json
+# A stand-in for a model server at home, and one for the Tinfoil proxy: they
+# answer with what they were sent.
+stand_in='
+import json, sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 class H(BaseHTTPRequestHandler):
     def do_POST(self):
@@ -93,7 +94,9 @@ class H(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
-HTTPServer(("0.0.0.0", 8000), H).serve_forever()' >/dev/null
+HTTPServer(("0.0.0.0", int(sys.argv[1])), H).serve_forever()'
+docker run -d --name smoke-provider --network egress --entrypoint python "$image" -c "$stand_in" 8000 >/dev/null
+docker run -d --name smoke-tinfoil --network litellm-egress --network-alias tinfoil --entrypoint python "$image" -c "$stand_in" 3301 >/dev/null
 sleep 2
 leaked="ghp_$(openssl rand -hex 18)" leaked2="sk-ant-api03-$(openssl rand -hex 24)" commit=$(openssl rand -hex 20)
 said="[{\"role\":\"user\",\"content\":\"keys $leaked and $leaked2, commit $commit\"}]"
@@ -106,6 +109,17 @@ for path in /v1/chat/completions /v1/messages /v1/responses; do
   [[ "$(grep -o _REDACTED <<<"$got" | wc -l)" -ge 2 ]] || fail "no sign of the key filter on $path"
 done
 ok "keys in a prompt are replaced before it leaves, and a commit hash is not"
+
+for m in deepseek-private kimi-private; do
+  got=$(api "$key" /v1/chat/completions -d "{\"model\":\"$m\",\"messages\":[{\"role\":\"user\",\"content\":\"private-prompt\"}]}" -D "$t/headers")
+  grep -q 'I got: .*private-prompt' <<<"$got" || fail "$m does not reach the Tinfoil proxy: $got"
+  grep -Eqi '^x-litellm-response-cost: *[0-9.e-]*[1-9]' "$t/headers" || fail "$m has no price, so budgets don't count it"
+done
+! grep private-prompt < <(docker logs litellm-egress 2>&1) || fail "a private prompt went through egress unencrypted"
+docker stop -t 1 smoke-tinfoil >/dev/null
+code=$(api "$key" /v1/chat/completions -m 120 -o "$t/answer" -w '%{http_code}' -d '{"model":"deepseek-private","messages":[{"role":"user","content":"private-prompt"}]}')
+[[ "$code" == [45]* ]] || fail "deepseek-private answered with status $code while the Tinfoil proxy was off: $(cat "$t/answer")"
+ok "private models go to the Tinfoil proxy, and fail without it instead of going elsewhere"
 
 # Every address of this machine, those on Docker's networks included.
 docker exec -i -e "HOST_ADDRESSES=$(hostname -I)" litellm python - <<'PY' || fail "LiteLLM can reach what it should not, or not what it should"

@@ -30,7 +30,7 @@ docker exec "$c" /egress -check || fail "does not answer"
 via=http://$(docker port "$c" 3128 | head -1)
 # --noproxy '': this machine's own settings don't count. -k: only the way there is tested.
 get() { curl -s -k -m 20 --noproxy '' -x "$via" -o /dev/null -w '%{http_connect} %{http_code}' "$@" || true; }
-for host in ${HOSTS:-$(sed 's/#.*//' deploy/egress-allow.txt)}; do
+for host in ${HOSTS:-$(sed 's/#.*//; /^\*/d' deploy/egress-allow.txt)}; do
   got=$(get "https://$host/")
   [[ "$got" =~ ^200\ [1-5][0-9][0-9]$ ]] || fail "no answer from $host ($got)"
 done

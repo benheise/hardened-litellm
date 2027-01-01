@@ -1,11 +1,13 @@
 name: install
 
 # Runs the installer the way a user does, with the published images and their
-# real signatures: a new stack, and a move from the first version. Publishes nothing.
+# real signatures: a new stack, a move from the first version, and the settings
+# for OpenCode. Also OpenCode's setup scripts, on the systems that they are for.
+# Publishes nothing.
 on:
   push:
     branches: ["**"]
-    paths: ["deploy/**", "scripts/**", "ci/test-install.sh", ".github/workflows/install.yml"]
+    paths: ["deploy/**", "scripts/**", "ci/test-install.sh", "ci/test-opencode.sh", ".github/workflows/install.yml"]
   schedule:
     - cron: "41 11 * * 1" # Mondays: do the newest images still install?
   workflow_dispatch:
@@ -22,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        from: [new, move]
+        from: [new, move, opencode]
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
@@ -34,3 +36,25 @@ jobs:
           persist-credentials: false
           fetch-depth: 0 # the first version
       - run: ci/test-install.sh ${{ matrix.from }}
+
+  opencode-setup:
+    name: OpenCode setup (${{ matrix.with }}, ${{ matrix.runner }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, with: bash }
+          - { runner: macos-15, with: bash }
+          - { runner: windows-2025, with: powershell } # 5.1, the one that is part of Windows
+          - { runner: windows-2025, with: pwsh }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # macOS: with its own old bash, as a user has it.
+      - run: /bin/bash ci/test-opencode.sh ${{ matrix.with }}
+        shell: bash

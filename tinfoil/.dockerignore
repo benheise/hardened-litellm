@@ -1,0 +1,3 @@
+*
+!healthcheck/*.go
+!healthcheck/go.mod
