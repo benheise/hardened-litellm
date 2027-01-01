@@ -73,7 +73,7 @@ case "${1:-}" in
   opencode)
     install
     # As a stack from before: without the Tinfoil proxy and the new models.
-    sudo sed -i '/^  tinfoil:/,/^  db:/{/^  db:/!d}; s/,tinfoil$//' $S/compose.yaml
+    sudo sed -i '/^  tinfoil:/,/^  db:/{/^  db:/!d}; s/,tinfoil$//; /AIOHTTP_TTL/d; /sysctls:/,+1d' $S/compose.yaml
     sudo sed -i '/# >>> opencode/,/# <<< opencode/d' $S/config.yaml
     sudo sed -i '/deepinfra/d; /tinfoil/d' $S/egress-allow.txt
     ! sudo grep -iE 'tinfoil|deepinfra' $S/compose.yaml $S/config.yaml $S/egress-allow.txt || fail "the old stack is not old"
@@ -132,7 +132,7 @@ case "${1:-}" in
     [[ "$(sudo cat $S/secrets/opencode/LITELLM_KEY)" == "$key" ]] || fail "a second run made another key"
     [[ "$(api "$(master)" "/key/info?key=$key" | jq -r .info.max_budget)" == 7* ]] || fail "a second run changed the budget"
     ! grep -q anthropic <<<"$(api "$key" /v1/models)" || fail "a second run kept a provider without a key"
-    [[ "$(sudo grep -c 'model_name: deepseek-everyday' $S/config.yaml) $(sudo grep -c '^  tinfoil:' $S/compose.yaml) $(sudo grep -c api.deepinfra.com $S/egress-allow.txt)" == "1 1 1" ]] || fail "a second run added things twice"
+    [[ "$(sudo grep -c 'model_name: deepseek-everyday' $S/config.yaml) $(sudo grep -c '^  tinfoil:' $S/compose.yaml) $(sudo grep -c tcp_syn_retries $S/compose.yaml) $(sudo grep -c AIOHTTP_TTL $S/compose.yaml) $(sudo grep -c api.deepinfra.com $S/egress-allow.txt)" == "1 1 1 1 1" ]] || fail "a second run added things twice"
     ok "a second run keeps the key and its budget, and updates its models"
     echo "$key" | bash deploy/opencode/setup.sh
     [[ "$(jq -r .model ~/.config/opencode/opencode.json)" == pi-everyday/deepseek-everyday ]] || fail "OpenCode's setup script did not write its settings"

@@ -155,7 +155,7 @@ before=$(docker logs litellm 2>&1) # the next two requests fail, with a tracebac
 api "$key" /v1/chat/completions -d '{"model":"elsewhere","messages":[{"role":"user","content":"x"}]}' >/dev/null
 grep -q 'denied "elsewhere.example:443"' < <(docker logs litellm-egress 2>&1) || fail "a provider that isn't listed was not refused"
 docker stop -t 1 smoke-tinfoil >/dev/null
-code=$(api "$key" /v1/chat/completions -m 120 -o "$t/answer" -w '%{http_code}' -d '{"model":"deepseek-private","messages":[{"role":"user","content":"private-prompt"}]}')
+code=$(api "$key" /v1/chat/completions -m 60 -o "$t/answer" -w '%{http_code}' -d '{"model":"deepseek-private","messages":[{"role":"user","content":"private-prompt"}]}')
 [[ "$code" == [45]* ]] || fail "deepseek-private answered with status $code while the Tinfoil proxy was off: $(cat "$t/answer")"
 ok "without the Tinfoil proxy, private models fail instead of going elsewhere"
 ! grep -E 'denied "?(raw|api|gen)[a-z.]*:443' < <(docker logs litellm-egress 2>&1) || fail "a listed host was refused"

@@ -637,6 +637,9 @@ print(json.dumps({"present": [n for n in ("deepseek-everyday", *private) if n in
   # LiteLLM has to reach the Tinfoil proxy directly, not through egress.
   grep -Eq '^ *NO_PROXY:.*tinfoil' "$t/compose.yaml" ||
     sed -i -E 's/^( *NO_PROXY: *)"([^"]*)"/\1"\2,tinfoil"/; t; s/^( *NO_PROXY: *)([^"#]*[^"# ])/\1\2,tinfoil/' "$t/compose.yaml"
+  # A stopped Tinfoil proxy should fail a request in seconds (deploy/stack.yml).
+  grep -q 'AIOHTTP_TTL_DNS_CACHE' "$t/compose.yaml" || sed -i 's/^\( *\)NO_PROXY:.*/&\n\1AIOHTTP_TTL_DNS_CACHE: "10"/' "$t/compose.yaml"
+  grep -q 'sysctls:' "$t/compose.yaml" || sed -i 's/^\( *\)container_name: litellm *$/&\n\1sysctls:\n\1  net.ipv4.tcp_syn_retries: "2"/' "$t/compose.yaml"
   { grep -q '^  tinfoil:' "$t/compose.yaml" && grep -Eq '^ *NO_PROXY:.*,tinfoil' "$t/compose.yaml"; } || die "$FILE has an unusual layout, so the Tinfoil proxy could not be added. Nothing was changed."
 
   found=$(read_config "$t/config.yaml") || die "$DIR/config.yaml can't be used for this: $(tail -1 "$t/why"). Nothing was changed."
