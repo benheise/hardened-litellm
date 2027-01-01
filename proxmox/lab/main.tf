@@ -1,7 +1,11 @@
-# The lab's VMs, one for each entry in vms.auto.tfvars.json. Run it with "lab
-# plan" and "lab apply", which fill in the server's settings and the token.
+# The lab's VMs, one for each entry in the lists that "lab plan" gets. Only
+# lab-broker runs this, as the user labctl. The limits below hold for everyone who
+# uses "lab", because OpenCode can't change this file.
 terraform {
   required_version = "~> 1.13"
+  backend "local" {
+    path = "/var/lib/opencode-lab/terraform.tfstate" # only labctl can read it
+  }
   required_providers {
     proxmox = {
       source  = "bpg/proxmox"
@@ -18,10 +22,9 @@ variable "storage" { type = string }
 variable "template" { type = number }
 variable "first_id" { type = number }
 variable "lab_net" { type = string }
-variable "ssh_keys" { type = list(string) }
 
 variable "vms" {
-  description = "name = { address, cores, memory (MB), disk (GB), template, user }"
+  description = "name = { address, cores, memory (MB), disk (GB), template, user, keys }"
   type = map(object({
     address  = number
     cores    = optional(number, 2)
@@ -29,17 +32,17 @@ variable "vms" {
     disk     = optional(number, 20)
     template = optional(number)
     user     = optional(string, "lab")
+    keys     = list(string)
   }))
   default = {}
 
-  # These catch mistakes. What the token can do is decided on the Proxmox server.
   validation {
     condition     = length(var.vms) <= 10
-    error_message = "More than 10 lab VMs. Raise the limit in main.tf if the server has room."
+    error_message = "More than 10 lab VMs. Delete some first (lab list)."
   }
   validation {
     condition     = alltrue([for v in var.vms : v.cores <= 8 && v.memory <= 16384 && v.disk <= 100])
-    error_message = "A VM is larger than 8 cores, 16384 MB or 100 GB. Raise the limit in main.tf if the server has room."
+    error_message = "A VM is larger than 8 cores, 16384 MB or 100 GB."
   }
   validation {
     condition     = alltrue([for v in var.vms : v.address >= 10 && v.address <= 199])
@@ -106,7 +109,7 @@ resource "proxmox_virtual_environment_vm" "lab" {
 
     user_account {
       username = each.value.user
-      keys     = var.ssh_keys
+      keys     = each.value.keys
     }
   }
 

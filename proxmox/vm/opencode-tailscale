@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Make OpenCode reachable over HTTPS from your own devices, at home and away.
+#
+#   sudo opencode-tailscale          set it up, or finish what is left; then shows
+#                                    the link and QR code for the first device
+#   sudo opencode-tailscale --off    close it again
+#
+# You need a free Tailscale account and its app on your devices. This installs
+# Tailscale from its own package source, asks you to open a link and log in, and
+# lets Tailscale pass https://opencode.<your tailnet>.ts.net on to OpenCode. Nobody
+# outside your tailnet can open that address.
+set -euo pipefail
+[[ $EUID == 0 ]] || { echo "run this with sudo" >&2; exit 1; }
+case "${1:-}" in
+  "") ;;
+  --off) tailscale serve reset; tailscale down; echo "Closed."; exit 0 ;;
+  *) sed -n '2,/^set/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 2 ;;
+esac
+
+if ! command -v tailscale >/dev/null; then
+  echo "Installing Tailscale"
+  # shellcheck disable=SC1091
+  . /etc/os-release
+  source=https://pkgs.tailscale.com/stable/ubuntu/$VERSION_CODENAME
+  t=$(mktemp -d)
+  trap 'rm -rf "$t"' EXIT
+  curl -fsSL --retry 3 -o "$t/key" "$source.noarmor.gpg"
+  curl -fsSL --retry 3 -o "$t/list" "$source.tailscale-keyring.list"
+  install -m 0644 "$t/key" /usr/share/keyrings/tailscale-archive-keyring.gpg
+  install -m 0644 "$t/list" /etc/apt/sources.list.d/tailscale.list
+  apt-get -qq -o DPkg::Lock::Timeout=300 update
+  DEBIAN_FRONTEND=noninteractive apt-get -qq -y -o DPkg::Lock::Timeout=300 install tailscale tailscale-archive-keyring >/dev/null
+  # Security updates of Ubuntu come by themselves; let Tailscale's too.
+  echo 'Unattended-Upgrade::Origins-Pattern { "origin=Tailscale"; };' >/etc/apt/apt.conf.d/52tailscale
+fi
+systemctl enable -q --now tailscaled
+
+if [[ "$(tailscale status --json | jq -r .BackendState)" != Running ]]; then
+  echo "Open the link below and log in with your Tailscale account."
+  # No names, routes or SSH access from the tailnet: this VM only offers OpenCode.
+  tailscale up --hostname opencode --accept-dns=false --accept-routes=false --ssh=false
+fi
+echo "Turning on HTTPS. If a link appears here, open it and allow HTTPS."
+tailscale serve --bg 4096
+name=$(tailscale status --json | jq -r '.Self.DNSName | rtrimstr(".")')
+[[ -n "$name" ]] || { echo "Tailscale gave this VM no name. Turn on MagicDNS: https://login.tailscale.com/admin/dns" >&2; exit 1; }
+cat <<T
+
+OpenCode is at https://$name for devices in your tailnet.
+Tailscale logs machines out after some months. To keep this one in, open
+https://login.tailscale.com/admin/machines and choose "Disable key expiry" for it.
+
+T
+exec opencode-pair "https://$name"

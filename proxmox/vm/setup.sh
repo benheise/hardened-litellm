@@ -6,12 +6,15 @@
 #   sudo bash proxmox/vm/setup.sh              again, with the settings there are
 #   sudo bash proxmox/vm/setup.sh --litellm http://192.168.1.2:4000
 #                                              connect LiteLLM, or change its key
+#   sudo bash proxmox/vm/setup.sh --http-at-home yes     (or no)
+#                                              plain HTTP for devices at home
 #
 # Who can do what in this VM:
 #   labadmin   you. Has sudo.
 #   opencode   OpenCode and every command it runs. No sudo, no password. It can
-#              read the Proxmox token and the LiteLLM key, because it uses them;
-#              what it can do with them is limited at the other end.
+#              read the LiteLLM key, because it uses it, but not the Proxmox token.
+#   labctl     Holds the Proxmox token and OpenTofu's state. Does what users in
+#              the group "lab" ask for with the command `lab`: see lab-broker.
 set -euo pipefail
 umask 022
 here=$(cd "$(dirname "$0")" && pwd)
@@ -21,11 +24,12 @@ die() { printf 'STOPPED: %s\n' "$*" >&2; exit 1; }
 say() { printf '\n== %s\n' "$*"; }
 [[ $EUID == 0 ]] || die "run this with sudo"
 
-from="" litellm="" key=""
+from="" litellm="" key="" http=""
 while (( $# )); do
   case "$1" in
     --from) from=$2; shift 2 ;;
     --litellm) litellm=${2%/}; litellm=${litellm%/v1}; shift 2 ;;
+    --http-at-home) http=$2; [[ "$http" == yes || "$http" == no ]] || die "--http-at-home yes, or no"; shift 2 ;;
     *) sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 2 ;;
   esac
 done
@@ -35,10 +39,13 @@ done
 id opencode >/dev/null 2>&1 || useradd --create-home --shell /bin/bash opencode
 passwd -q -l opencode
 chmod 0700 /home/opencode
-install -d -m 0750 -o root -g opencode "$conf"
+getent group lab >/dev/null || groupadd --system lab
+id labctl >/dev/null 2>&1 || useradd --system --user-group --no-create-home --home-dir /var/lib/opencode-lab --shell /usr/sbin/nologin labctl
+usermod -aG lab opencode
+install -d -m 0755 "$conf"
 if [[ -n "$from" ]]; then
   for f in lab.env admin.pub ca.pem; do install -m 0644 "$from/$f" "$conf/$f"; done
-  install -m 0640 -g opencode "$from/token" "$conf/token"
+  install -m 0640 -g labctl "$from/token" "$conf/token"
   key=$(cat "$from/litellm-key")
 fi
 [[ -s "$conf/lab.env" ]] || die "$conf/lab.env is missing. Start with proxmox/install.sh on the Proxmox server."
@@ -50,6 +57,14 @@ if [[ -n "$litellm" ]]; then
   read -rsp "LiteLLM key for OpenCode, not shown: " key; echo
 fi
 
+usermod -aG lab "$ADMIN"
+setting() { # NAME VALUE
+  grep -v "^$1=" "$conf/lab.env" >"$conf/lab.env.new" || true
+  printf '%s=%q\n' "$1" "$2" >>"$conf/lab.env.new"
+  mv "$conf/lab.env.new" "$conf/lab.env"
+}
+if [[ -n "$http" ]]; then HTTP_AT_HOME=$http; setting HTTP_AT_HOME "$http"; fi
+
 # OpenCode's settings are root's, and count for more than any that OpenCode can
 # write. They are put together first, so that a wrong key changes nothing.
 new=$(mktemp -d)
@@ -60,8 +75,7 @@ if [[ -n "$LITELLM_URL" && -n "$key" ]]; then
   XDG_CONFIG_HOME=$new/litellm bash "$repo/deploy/opencode/setup.sh" "$LITELLM_URL" <<<"$key" | grep -v '^Quit OpenCode'
   rules "$new/litellm/opencode/opencode.json"
   sed -i "s#$new/litellm#/etc#g" "$new/opencode.json"
-  grep -v '^LITELLM_URL=' "$conf/lab.env" >"$new/lab.env"; printf 'LITELLM_URL=%q\n' "$LITELLM_URL" >>"$new/lab.env"
-  install -m 0644 "$new/lab.env" "$conf/lab.env"
+  setting LITELLM_URL "$LITELLM_URL"
 fi
 
 say "Installing packages"
@@ -105,11 +119,36 @@ if [[ "$(readlink /usr/local/bin/tofu || true)" != "/opt/tofu/$TOFU_VERSION/tofu
   rm -rf "$t"
 fi
 
+say "Installing the lab's service"
+# All of this is root's, and labctl can only run it. So the limits in main.tf hold
+# for everybody. The provider is checked against the hashes in the lock file.
+code=/usr/local/lib/opencode-lab
+t=$(mktemp -d)
+install -m 0644 "$here/../lab/main.tf" "$here/../lab/.terraform.lock.hcl" "$t/"
+install -m 0755 "$here/lab-broker" "$t/"
+(cd "$t" && CHECKPOINT_DISABLE=1 tofu init -input=false -lockfile=readonly -no-color >"$t/init.log") || die "OpenTofu could not get its Proxmox provider: $(tail -n 20 "$t/init.log")"
+rm "$t/init.log"
+chmod -R a+rX "$t"
+systemctl stop lab-broker.socket 2>/dev/null || true
+for (( i = 0; ; i++ )); do # a change that is running finishes first
+  systemctl list-units --no-legend 'lab-broker@*' | grep -q . || break
+  (( i % 15 )) || echo "Waiting for a lab command to finish"
+  (( i < 300 )) || die "a lab command is still running: systemctl status 'lab-broker@*'"
+  sleep 2
+done
+rm -rf "$code"
+mv "$t" "$code"
+install -m 0755 "$here/lab" /usr/local/bin/lab
+install -m 0644 "$here/lab-broker.socket" "$here/lab-broker@.service" /etc/systemd/system/
+grep -qF " $PVE_NAME" /etc/hosts || echo "$PVE_IP $PVE_NAME" >>/etc/hosts
+systemctl daemon-reload
+systemctl enable -q --now lab-broker.socket
+
 say "Installing OpenCode"
 install -m 0755 "$here/opencode-update.sh" /usr/local/sbin/opencode-update
 install -m 0755 "$here/opencode-pair" /usr/local/sbin/opencode-pair
 install -m 0755 "$here/opencode-health" /usr/local/sbin/opencode-health
-install -m 0755 "$here/lab" /usr/local/bin/lab
+install -m 0755 "$here/opencode-tailscale" /usr/local/sbin/opencode-tailscale
 [[ -L /opt/opencode/current ]] || opencode-update --version "$OPENCODE_VERSION"
 ln -sfn /opt/opencode/current/opencode /usr/local/bin/opencode
 
@@ -117,8 +156,12 @@ as() { runuser -u opencode -- env HOME=/home/opencode PATH=/usr/local/bin:/usr/b
 service=/home/opencode/.config/opencode/service.json
 if ! as test -s "$service"; then
   as mkdir -p /home/opencode/.config/opencode
-  jq -n --arg p "$(openssl rand -hex 24)" '{hostname: "0.0.0.0", port: 4096, password: $p}' | as sh -c "umask 077; cat >$service"
+  jq -n --arg p "$(openssl rand -hex 24)" '{port: 4096, password: $p}' | as sh -c "umask 077; cat >$service"
 fi
+address=127.0.0.1
+[[ "${HTTP_AT_HOME:-no}" != yes ]] || address=0.0.0.0
+# shellcheck disable=SC2016
+as sh -c 'umask 077; jq --arg a "$1" ".hostname = \$a" "$2" >"$2.new" && mv "$2.new" "$2"' _ "$address" "$service"
 
 install -d -m 0755 /etc/opencode
 if [[ ! -s "$new/opencode.json" ]]; then
@@ -147,28 +190,17 @@ Host $LAB_NET.*
   ForwardAgent no
 S
 lab=/home/opencode/lab
-# shellcheck disable=SC2016
-put() { as sh -c 'cat >"$1"' _ "$lab/$1" <"$here/../lab/$1"; }
-install -d "$conf/lab-files" # as they came, to tell later whether you changed yours
 if ! as test -d "$lab/.git"; then
   as mkdir -p "$lab"
-  for f in main.tf vms.auto.tfvars.json .terraform.lock.hcl .gitignore; do put "$f"; done
+  # shellcheck disable=SC2016
+  for f in vms.auto.tfvars.json .gitignore; do as sh -c 'cat >"$1"' _ "$lab/$f" <"$here/../lab/$f"; done
   as git -C "$lab" init -q -b main
   as git -C "$lab" config user.name OpenCode
   as git -C "$lab" config user.email opencode@localhost
   as git -C "$lab" add -A
   as git -C "$lab" commit -q -m "Empty lab"
-else
-  for f in main.tf .terraform.lock.hcl; do
-    if as cat "$lab/$f" | cmp -s - "$here/../lab/$f"; then continue; fi
-    if as cat "$lab/$f" | cmp -s - "$conf/lab-files/$f"; then put "$f"; echo "$f is now the new version; commit it in $lab"
-    else echo "Note: $lab/$f was changed there, so it stays. The new version is $here/../lab/$f"; fi
-  done
 fi
-install -m 0644 "$here/../lab/main.tf" "$here/../lab/.terraform.lock.hcl" "$conf/lab-files/"
-as lab init
 
-grep -qF " $PVE_NAME" /etc/hosts || echo "$PVE_IP $PVE_NAME" >>/etc/hosts
 install -m 0644 "$here/opencode.service" "$here/opencode-update.service" "$here/opencode-update.timer" "$here/opencode-health.service" "$here/opencode-health.timer" /etc/systemd/system/
 systemctl daemon-reload
 systemctl enable -q opencode opencode-update.timer opencode-health.timer

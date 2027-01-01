@@ -6,23 +6,31 @@
 #   sudo lab-firewall internet on     let them out again (not to private addresses)
 #
 # OpenCode's own user can't run this: it is not root and has no sudo.
+#
+# Users in /etc/opencode-lab/agents, one name a line, are held to the same limits
+# as OpenCode. Run this again after a change there.
 set -euo pipefail
 conf=/etc/opencode-lab
 # shellcheck disable=SC1091
 . "$conf/lab.env"
 [[ $EUID == 0 ]] || { echo "run this with sudo" >&2; exit 1; }
 if [[ "${1:-}" == internet ]]; then
-  case "${2:-}" in on | off) echo "$2" >"$conf/internet" ;; *) echo "usage: lab-firewall internet on|off" >&2; exit 2 ;; esac
+  case "${2:-}" in on | off) ;; *) echo "usage: lab-firewall internet on|off" >&2; exit 2 ;; esac
 elif (( $# )); then sed -n '2,/^set/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 2; fi
-internet=$(cat "$conf/internet" 2>/dev/null || echo on)
+internet=${2:-$(cat "$conf/internet" 2>/dev/null || echo off)}
 dev() { ip -4 -j addr show | jq -r --arg ip "$1" '[.[] | select(any(.addr_info[]; .local == $ip)) | .ifname][0] // empty'; }
 home=$(dev "$LAN_IP") lab=$(dev "$LAB_NET.1")
 [[ -n "$home" && -n "$lab" ]] || { echo "can't find the network cards for $LAN_IP and $LAB_NET.1" >&2; exit 1; }
 
+agents=$(grep -hE '^[a-z_][a-z0-9_-]*$' "$conf/agents" 2>/dev/null | grep -vx opencode | sed 's/.*/, "&"/' | tr -d '\n' || true)
+ports=22
+[[ "${HTTP_AT_HOME:-no}" != yes ]] || ports="22, 4096"
+
 litellm_rule="" litellm_host=${LITELLM_URL#*://}
 if [[ -n "$litellm_host" ]]; then
   case "$LITELLM_URL" in *://*:*) port=${litellm_host##*:} ;; https:*) port=443 ;; *) port=80 ;; esac
-  litellm_ip=$(getent ahostsv4 "${litellm_host%:*}" | awk 'NR == 1 {print $1}')
+  litellm_ip=${litellm_host%:*}
+  [[ "$litellm_ip" =~ ^[0-9.]+$ ]] || litellm_ip=$(getent ahostsv4 "$litellm_ip" | awk 'NR == 1 {print $1}')
   [[ -n "$litellm_ip" ]] || { echo "can't find the address of $litellm_host" >&2; exit 1; }
   litellm_rule="ip daddr $litellm_ip tcp dport $port accept"
 fi
@@ -55,8 +63,8 @@ table inet opencode_lab {
     ct state established,related accept
     ct state invalid drop
     meta l4proto { icmp, ipv6-icmp } accept
-    iifname "$home" ip saddr $ALLOW_FROM tcp dport { 22, 4096 } accept
-    iifname "tailscale0" tcp dport { 22, 443, 4096 } accept
+    iifname "$home" ip saddr $ALLOW_FROM tcp dport { $ports } accept
+    iifname "tailscale0" tcp dport { 22, 443 } accept
     iifname "$home" udp dport 41641 accept
   }
   chain forward {
@@ -67,7 +75,8 @@ table inet opencode_lab {
   }
   chain output {
     type filter hook output priority filter; policy accept;
-    meta skuid "opencode" jump agent
+    meta skuid { "opencode"$agents } jump agent
+    meta skuid "labctl" jump broker
   }
   chain agent {
     oifname "lo" accept
@@ -75,9 +84,14 @@ table inet opencode_lab {
     # Home devices can have public IPv6 addresses, which no list tells apart.
     meta nfproto ipv6 reject
     oifname "$lab" accept
-    ip daddr $PVE_IP tcp dport 8006 accept
     $litellm_rule
     ip daddr @private reject
+  }
+  # Holds the Proxmox token, so it reaches Proxmox and nothing else.
+  chain broker {
+    oifname "lo" accept
+    ip daddr $PVE_IP tcp dport 8006 accept
+    reject
   }
   chain nat {
     type nat hook postrouting priority srcnat; policy accept;
@@ -88,4 +102,6 @@ N
 nft -c -f "$new"
 install -m 0644 "$new" /etc/nftables.conf
 nft -f /etc/nftables.conf
+echo "$internet" >"$conf/internet" # for "lab internet"
+chmod 0644 "$conf/internet"
 echo "Firewall loaded. Lab VMs and the internet: $internet"

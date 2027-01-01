@@ -1,0 +1,35 @@
+[Unit]
+Description=Lab request
+CollectMode=inactive-or-failed
+Requires=nftables.service
+After=nftables.service
+
+[Service]
+ExecStart=/usr/local/lib/opencode-lab/lab-broker
+User=labctl
+Group=labctl
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+StateDirectory=opencode-lab
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native

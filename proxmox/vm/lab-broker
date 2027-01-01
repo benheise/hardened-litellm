@@ -1,0 +1,348 @@
+#!/usr/bin/python3 -I
+"""Does what the `lab` command asks for, as the user labctl.
+
+Only labctl can read the Proxmox token and OpenTofu's state. OpenCode, and any
+other user in the group "lab", reaches this through /run/opencode-lab.sock:
+systemd starts one of these for each connection (lab-broker@.service). It takes
+one JSON request, answers with text, and ends with a line "\0exit N".
+
+What a caller can change is its own list of VMs, as data. The OpenTofu files are
+root's, so the limits in main.tf hold, and nothing that a caller sends is run.
+Each Linux user has a list of its own; a plan covers all lists, with everybody
+else's as it was last applied.
+"""
+import fcntl, hashlib, json, os, pwd, re, secrets, socket, ssl, struct, subprocess, sys, time
+import urllib.error, urllib.parse, urllib.request
+
+CONF, CODE, STATE = "/etc/opencode-lab", "/usr/local/lib/opencode-lab", "/var/lib/opencode-lab"
+LISTS, PLANS, MERGED = STATE + "/lists", STATE + "/plans", STATE + "/vms.json"
+MAX_REQUEST = 256 * 1024
+NAME = re.compile(r"[a-z][a-z0-9-]{0,40}")
+SNAPSHOT = re.compile(r"[A-Za-z][A-Za-z0-9_-]{1,39}")
+LOGIN = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
+# An SSH public key without options.
+KEY = re.compile(r"(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)) [A-Za-z0-9+/=]{40,1000}( [A-Za-z0-9@._-]{1,100})?")
+NUMBERS = ("address", "cores", "memory", "disk", "template")
+
+
+class Stop(Exception):
+    pass
+
+
+def read(path, default=None):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        if default is None:
+            raise
+        return default
+
+
+def write(path, data):
+    with open(path + ".new", "w") as f:
+        json.dump(data, f)
+    os.replace(path + ".new", path)
+
+
+def settings():
+    """lab.env: plain values, written by install.sh with printf %q."""
+    out = {}
+    with open(CONF + "/lab.env") as f:
+        for line in f:
+            name, sep, value = line.rstrip("\n").partition("=")
+            if sep:
+                out[name] = re.sub(r"\\(.)", r"\1", value).strip("'")
+    return out
+
+
+ENV = settings()
+NODE = ENV["PVE_NODE"]
+
+
+class Out:
+    """The caller. When it goes away, the work goes on, so that no apply stops half-way."""
+
+    def __init__(self, conn):
+        self.conn, self.gone = conn, False
+
+    def raw(self, data):
+        if not self.gone:
+            try:
+                self.conn.sendall(data)
+            except OSError:
+                self.gone = True
+
+    def say(self, text):
+        self.raw((text + "\n").encode())
+
+
+def check_list(vms):
+    if not isinstance(vms, dict):
+        raise Stop('"vms" has to be an object: {"vms": {"web1": {"address": 10}}}')
+    for name, vm in vms.items():
+        if not NAME.fullmatch(name):
+            raise Stop(f"not a usable VM name: {name!r} (lower-case letters, digits and hyphens)")
+        if not isinstance(vm, dict) or "address" not in vm:
+            raise Stop(f'{name}: needs at least {{"address": 10}}')
+        for key, value in vm.items():
+            if key in NUMBERS:
+                if type(value) is not int or value < 1:
+                    raise Stop(f"{name}: {key} has to be a whole number")
+            elif key == "user":
+                if not isinstance(value, str) or not LOGIN.fullmatch(value):
+                    raise Stop(f"{name}: not a usable user name")
+            else:
+                raise Stop(f"{name}: unknown setting {key!r}")
+    return vms
+
+
+def lists():
+    """{caller: {"vms": ..., "made": {name: {"time": ..., "keys": [...]}}}}, as last applied."""
+    return {f[:-5]: read(f"{LISTS}/{f}") for f in sorted(os.listdir(LISTS)) if f.endswith(".json")}
+
+
+def token():
+    with open(CONF + "/token") as f:
+        return f.read().strip()
+
+
+def api(method, path, data=None):
+    request = urllib.request.Request(
+        f"https://{ENV['PVE_NAME']}:8006/api2/json{path}", method=method,
+        headers={"Authorization": "PVEAPIToken=" + token()},
+        data=None if data is None else urllib.parse.urlencode(data).encode())
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=CONF + "/ca.pem")))
+    try:
+        with opener.open(request, timeout=60) as answer:
+            return json.load(answer)["data"]
+    except urllib.error.HTTPError as e:
+        raise Stop(f"Proxmox answered {e.code} to {method} {path}: {e.reason}")
+    except OSError as e:
+        raise Stop(f"can't reach Proxmox: {e}")
+
+
+def task(method, path, data=None):
+    upid = api(method, path, {} if data is None and method == "POST" else data)
+    for _ in range(600):
+        status = api("GET", f"/nodes/{NODE}/tasks/{urllib.parse.quote(upid, safe='')}/status")
+        if status["status"] == "stopped":
+            if status["exitstatus"] != "OK" and not status["exitstatus"].startswith("WARNINGS"):
+                raise Stop("Proxmox: " + status["exitstatus"])
+            return
+        time.sleep(1)
+    raise Stop("Proxmox is still busy with this after 10 minutes")
+
+
+def tofu(args, out=None, capture=False):
+    env = {
+        **os.environ, "PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": STATE, "LANG": "C.UTF-8",
+        "SSL_CERT_FILE": CONF + "/ca.pem", "TF_IN_AUTOMATION": "1", "CHECKPOINT_DISABLE": "1",
+        "PROXMOX_VE_ENDPOINT": f"https://{ENV['PVE_NAME']}:8006/", "PROXMOX_VE_API_TOKEN": token(),
+        "TF_VAR_node": NODE, "TF_VAR_pool": ENV["PVE_POOL"], "TF_VAR_storage": ENV["PVE_STORAGE"],
+        "TF_VAR_template": ENV["PVE_TEMPLATE"], "TF_VAR_first_id": ENV["PVE_FIRST_ID"], "TF_VAR_lab_net": ENV["LAB_NET"],
+    }
+    process = subprocess.Popen(["tofu", *args], cwd=CODE, env=env, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=None if capture else subprocess.STDOUT)
+    if capture:
+        return process.communicate()[0].decode(), process.returncode
+    for line in process.stdout:
+        if out:
+            out.raw(line)
+    return process.wait()
+
+
+def plan(out, caller, request):
+    vms = check_list(request.get("vms"))
+    key = request.get("key", "")
+    if not isinstance(key, str) or not KEY.fullmatch(key):
+        raise Stop("no usable SSH key came with this")
+    everyone = lists()
+    with open(CONF + "/admin.pub") as f:
+        keys = [line.strip() for line in f if line.strip()] + [key]
+    # A VM keeps the keys that it was made with. Others would replace the VM.
+    made = everyone.get(caller, {}).get("made", {})
+    made = {name: made.get(name, {"time": 0, "keys": keys}) for name in vms}
+    everyone[caller] = {"vms": vms, "made": made}
+    merged, addresses = {}, {}
+    for who, entry in everyone.items():
+        for name, vm in entry["vms"].items():
+            if name in merged:
+                raise Stop(f"there is a VM {name} of another user already")
+            if vm["address"] in addresses:
+                raise Stop(f"address {vm['address']} is used twice: {name} and {addresses[vm['address']]}")
+            addresses[vm["address"]] = name
+            merged[name] = {**vm, "keys": entry["made"][name]["keys"]}
+    for old in os.listdir(PLANS):  # one plan for each caller
+        if old.startswith(caller + "."):
+            os.unlink(f"{PLANS}/{old}")
+    identity = secrets.token_hex(16)
+    base = f"{PLANS}/{caller}.{identity}"
+    write(MERGED, {"vms": merged})
+    if tofu(["plan", "-input=false", "-no-color", "-var-file=" + MERGED, "-out=" + base + ".plan"], out):
+        if os.path.exists(base + ".plan"):
+            os.unlink(base + ".plan")
+        raise Stop("no plan was made")
+    write(base + ".json", {"vms": vms, "made": made, "others": fingerprint(everyone, caller)})
+    out.raw(b"\0plan " + identity.encode() + b"\n")
+
+
+def fingerprint(everyone, caller):
+    return hashlib.sha256(json.dumps({k: v["vms"] for k, v in everyone.items() if k != caller}, sort_keys=True).encode()).hexdigest()
+
+
+def saved_plan(caller, request):
+    identity = request.get("plan", "")
+    if not isinstance(identity, str) or not re.fullmatch(r"[0-9a-f]{32}", identity):
+        raise Stop('run "lab plan" first, and look at what it shows')
+    base = f"{PLANS}/{caller}.{identity}"
+    if not os.path.exists(base + ".json"):
+        raise Stop('that plan is used or outdated. Run "lab plan" again')
+    return base
+
+
+def plan_json(out, caller, request):
+    text, code = tofu(["show", "-json", saved_plan(caller, request) + ".plan"], capture=True)
+    if code:
+        raise Stop("the plan can't be read")
+    out.say(text.strip())
+
+
+def apply(out, caller, request):
+    base = saved_plan(caller, request)
+    wanted = read(base + ".json")
+    everyone = lists()
+    if fingerprint(everyone, caller) != wanted["others"]:
+        raise Stop('another user changed the lab since this plan. Run "lab plan" again')
+    os.unlink(base + ".json")  # a plan is used once
+    before = everyone.get(caller, {"vms": {}, "made": {}})
+    now = int(time.time())
+    for vm in wanted["made"].values():
+        vm["time"] = vm["time"] or now
+
+    def record(names=None):
+        both = {part: {n: v for n, v in {**before[part], **wanted[part]}.items() if names is None or n in names} for part in ("vms", "made")}
+        write(f"{LISTS}/{caller}.json", both)
+
+    record()  # the old and the new ones, in case this is cut off: nothing is forgotten
+    code = tofu(["apply", "-input=false", "-no-color", base + ".plan"], out)
+    os.unlink(base + ".plan")
+    if code:
+        there, failed = tofu(["state", "list"], capture=True)
+        if not failed:
+            record(re.findall(r'^proxmox_virtual_environment_vm\.lab\["(.*)"\]$', there, re.M))
+        raise Stop('not everything was done. "lab list" shows what is there; "lab plan" shows what is left to do')
+    record(wanted["vms"])
+
+
+def show(out, caller, request):
+    there = {v["vmid"]: v for v in api("GET", "/cluster/resources?type=vm") if v.get("pool") == ENV["PVE_POOL"]}
+    rows, now = [], time.time()
+    for who, entry in lists().items():
+        for name, vm in entry["vms"].items():
+            number = int(ENV["PVE_FIRST_ID"]) + vm["address"]
+            real = there.pop(number, {})
+            rows.append([number, name, real.get("status", "missing"), f"{ENV['LAB_NET']}.{vm['address']}", who, int((now - entry["made"][name]["time"]) / 86400)])
+    rows += [[number, v.get("name", ""), v.get("status", ""), "-", "(nobody)", "-"] for number, v in there.items()]
+    if request.get("json"):
+        out.say(json.dumps([dict(zip(("id", "name", "status", "address", "owner", "days"), r)) for r in rows]))
+    elif not rows:
+        out.say("No lab VMs.")
+    else:
+        for r in [["ID", "NAME", "STATUS", "ADDRESS", "OWNER", "DAYS"], *sorted(rows, key=lambda r: r[0])]:
+            out.say("{:<6}{:<24}{:<10}{:<16}{:<12}{}".format(*r))
+
+
+def own(caller, request):
+    vms = lists().get(caller, {"vms": {}})["vms"]
+    name = request.get("name")
+    if not isinstance(name, str) or name not in vms:
+        raise Stop(f"you have no lab VM {name!r} (see: lab list)")
+    return name, f"/nodes/{NODE}/qemu/{int(ENV['PVE_FIRST_ID']) + vms[name]['address']}"
+
+
+def snapshot_name(request):
+    name = request.get("snapshot")
+    if not isinstance(name, str) or not SNAPSHOT.fullmatch(name):
+        raise Stop(f"not a usable snapshot name: {name!r}")
+    return name
+
+
+def snapshot(out, caller, request):
+    (name, path), snap = own(caller, request), snapshot_name(request)
+    task("POST", path + "/snapshot", {"snapname": snap})
+    out.say(f"Saved {name} as {snap}")
+
+
+def rollback(out, caller, request):
+    (name, path), snap = own(caller, request), snapshot_name(request)
+    task("POST", f"{path}/snapshot/{snap}/rollback", {"start": 1})
+    out.say(f"{name} is back at {snap}")
+
+
+def delete_snapshot(out, caller, request):
+    (name, path), snap = own(caller, request), snapshot_name(request)
+    task("DELETE", f"{path}/snapshot/{snap}")
+    out.say(f"Deleted {snap} of {name}")
+
+
+def power(what):
+    def run(out, caller, request):
+        name, path = own(caller, request)
+        task("POST", f"{path}/status/{what}")
+        out.say(f"{name}: {what} done")
+    return run
+
+
+def check(out, caller, request):
+    api("GET", f"/pools/{ENV['PVE_POOL']}")
+    api("GET", f"/nodes/{NODE}/qemu/{ENV['PVE_TEMPLATE']}/config")
+    out.say("Proxmox accepts the token")
+
+
+COMMANDS = {"check": check, "list": show, "plan": plan, "plan-json": plan_json, "apply": apply, "snapshot": snapshot,
+            "rollback": rollback, "delete-snapshot": delete_snapshot, "start": power("start"), "stop": power("stop")}
+
+
+def main():
+    os.umask(0o077)
+    for folder in (LISTS, PLANS):
+        os.makedirs(folder, exist_ok=True)
+    conn = socket.socket(fileno=0)
+    uid = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
+    caller = pwd.getpwuid(uid).pw_name
+    out, code = Out(conn), 0
+    try:
+        conn.settimeout(20)
+        data = b""
+        while chunk := conn.recv(65536):
+            data += chunk
+            if len(data) > MAX_REQUEST:
+                raise Stop("that is too much")
+        conn.settimeout(60)
+        try:
+            request = json.loads(data)
+            command = COMMANDS[request["command"]]
+        except (ValueError, KeyError, TypeError):
+            raise Stop("not a request that this understands")
+        with open(STATE + "/lock", "w") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                out.say("Waiting for another lab command to finish")
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            command(out, caller, request)
+    except Stop as e:
+        out.say(f"STOPPED: {e}")
+        code = 1
+    except Exception as e:  # the details are for the journal, not for the caller
+        out.say("STOPPED: something went wrong. See: journalctl -u 'lab-broker@*'")
+        out.raw(b"\0exit 1\n")
+        raise
+    out.raw(b"\0exit %d\n" % code)
+    print(caller, "done" if code == 0 else "refused or failed", file=sys.stderr)
+
+
+main()

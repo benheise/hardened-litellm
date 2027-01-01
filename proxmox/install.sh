@@ -6,6 +6,9 @@
 #   bash proxmox/install.sh --dry-run              show what it would do
 #   bash proxmox/install.sh --allow-template 9001  let OpenCode clone one more
 #                                                  template of yours
+#   bash proxmox/install.sh --allow-litellm http://192.168.1.2:4000
+#                                                  let the VM reach LiteLLM, when
+#                                                  that is added or moved later
 #   bash proxmox/install.sh --remove               undo; asks first
 #
 # Settings, asked for when they are left out:
@@ -13,7 +16,11 @@
 #   --gateway 192.168.1.1      your router (default: this server's own)
 #   --ssh-key FILE             your public key, for logging in to the VM
 #   --litellm URL              LiteLLM, such as http://192.168.1.2:4000
-#   --allow-from CIDR          who may open OpenCode (default: the VM's network)
+#   --http-at-home             also open OpenCode over plain HTTP at home. Without
+#                              this, it opens over HTTPS with Tailscale, which you
+#                              set up in the VM afterwards, or an SSH tunnel
+#   --allow-from CIDR          who may log in to the VM with SSH, and use plain HTTP
+#                              (default: the VM's network)
 #   --storage NAME             for VM disks (default: local-zfs or local-lvm)
 #   --bridge NAME, --vlan N    the home network (default: vmbr0, and this server's VLAN)
 #   --dns ADDRESS              DNS server for the VM (default: this server's)
@@ -27,7 +34,10 @@
 #   - the user opencode@pve with a token that can create and change VMs in that
 #     pool, on that storage, by cloning that template, and do nothing else. It
 #     can't choose a VM's network: see ROLE_LAB below;
-#   - the OpenCode VM itself, outside the pool, so that OpenCode can't change it.
+#   - the OpenCode VM itself, outside the pool, so that OpenCode can't change it;
+#   - firewall rules on this server, which keep lab VMs away from it, and keep the
+#     OpenCode VM away from your home network, except for LiteLLM and this server's
+#     API. They apply to these VMs only.
 #
 # Existing VMs, containers and networks are not touched. Needs Proxmox VE 9.
 set -euo pipefail
@@ -56,16 +66,18 @@ ROLE_NET="SDN.Use"
 die() { printf 'STOPPED: %s\n' "$*" >&2; exit 1; }
 say() { printf '\n== %s\n' "$*"; }
 
-action=install ip="" gateway="" keyfile="" litellm="" allow="" storage="" bridge=vmbr0 vlan="" dns="" vmid=900 tmpl=9000 yes=0 extra=""
+action=install ip="" gateway="" keyfile="" litellm="" allow="" storage="" bridge=vmbr0 vlan="" dns="" vmid=900 tmpl=9000 yes=0 extra="" http=no
 while (( $# )); do
   case "$1" in
     --dry-run | --remove) action=${1#--}; shift; continue ;;
     --yes) yes=1; shift; continue ;;
+    --http-at-home) http=yes; shift; continue ;;
     -h | --help) sed -n '2,/^set -euo/p' "$self" | sed '$d; s/^# \{0,1\}//'; exit 0 ;;
   esac
   (( $# >= 2 )) || die "$1 needs a value, or is unknown (see --help)"
   case "$1" in
     --allow-template) action=allow-template extra=$2 ;;
+    --allow-litellm) action=allow-litellm litellm=${2%/} ;;
     --ip) ip=$2 ;;
     --gateway) gateway=$2 ;;
     --ssh-key) keyfile=$2; [[ "$2" == /* ]] || keyfile=$here/$2 ;;
@@ -102,6 +114,31 @@ acl() { # PATH ROLE: for the user and for its token, which needs its own
   pveum acl modify "$1" --tokens "$PVE_USER!$TOKEN" --roles "$2" --propagate "${3:-0}"
 }
 
+# The line that lets the OpenCode VM reach LiteLLM.
+litellm_rule() { # URL or nothing
+  local host=${1#*://} port ip
+  [[ -n "$host" ]] || { echo "    # litellm: none"; return; }
+  case "$host" in *:*) port=${host##*:} ;; *) port=80; [[ "$1" != https:* ]] || port=443 ;; esac
+  ip=${host%:*}
+  [[ "$ip" =~ ^[0-9.]+$ ]] || ip=$(getent ahostsv4 "$ip" | awk 'NR == 1 {print $1}')
+  [[ -n "$ip" ]] || die "can't find the address of $host"
+  echo "    ip daddr $ip tcp dport $port accept # litellm"
+}
+
+# --- LiteLLM was added or moved
+if [[ "$action" == allow-litellm ]]; then
+  litellm=${litellm%/v1}
+  [[ "$litellm" =~ ^https?://[A-Za-z0-9.-]+(:[0-9]+)?$ ]] || die "not an address: $litellm"
+  grep -q '# litellm' "/etc/$GUARD_RULES" 2>/dev/null || die "run the setup first"
+  rule=$(litellm_rule "$litellm")
+  sed "s|^.*# litellm.*\$|$rule|" "/etc/$GUARD_RULES" >"/etc/$GUARD_RULES.new"
+  nft -c -f "/etc/$GUARD_RULES.new"
+  mv "/etc/$GUARD_RULES.new" "/etc/$GUARD_RULES"
+  nft -f "/etc/$GUARD_RULES"
+  echo "The OpenCode VM can now reach $litellm. Connect it there: sudo bash proxmox/vm/setup.sh --litellm $litellm"
+  exit 0
+fi
+
 # --- one more template
 if [[ "$action" == allow-template ]]; then
   is_number "$extra"
@@ -125,7 +162,7 @@ fi
 # --- undo
 if [[ "$action" == remove ]]; then
   members=$(pvesh get "/pools/$POOL" --output-format json 2>/dev/null | jq -r '.members[]? | select(.vmid) | "\(.vmid) \(.name)"' || true)
-  [[ -z "$members" ]] || die "these lab VMs are still there; remove them first (lab destroy, or the web page):"$'\n'"$members"
+  [[ -z "$members" ]] || die "these lab VMs are still there; remove them first (an empty list and "lab apply", or the web page):"$'\n'"$members"
   ours=""
   for id in $(guests | jq -r --arg n "$node" '.[] | select(.type == "qemu" and .node == $n) | .vmid'); do
     ! qm config "$id" 2>/dev/null | grep -qE '^description: opencode-lab(:|%3A)' || ours+=" $id"
@@ -206,6 +243,8 @@ if [[ -n "$litellm" && "$action" == install ]]; then
   case "$code" in 200) ;; 401 | 403) die "LiteLLM does not accept this key" ;; *) die "LiteLLM does not answer at $litellm. On the Pi: install.sh --lan --opencode. Or press Enter at its address and connect it later." ;; esac
 fi
 
+guard_rule=$(litellm_rule "$litellm")
+
 # --- nothing of this may be there already
 taken=$(guests | jq -r --argjson f "$FIRST_ID" '[.[].vmid | select(. >= $f + 10 and . <= $f + 199)] | join(" ")')
 [[ -z "$taken" ]] || die "lab VMs get the numbers $((FIRST_ID + 10)) to $((FIRST_ID + 199)), but these are taken: $taken. Change FIRST_ID in this script."
@@ -238,15 +277,17 @@ This will create, on $node:
   VM        $vmid   OpenCode at $ip on $bridge${vlan:+ (VLAN $vlan)}, 2 cores, 4 GB memory, up to 32 GB on $storage, starts with the server
   pool      $POOL, user $PVE_USER with a token for VMs in that pool only
 
-  OpenCode opens at http://$vm_ip:4096 for $allow, with a password
+  OpenCode opens $(if [[ "$http" == yes ]]; then echo "at http://$vm_ip:4096 for $allow, with a password but not encrypted"; else echo "over HTTPS on your own devices, after you log in to Tailscale in the VM (--http-at-home for plain HTTP)"; fi)
   Models come from ${litellm:-(not set up yet)}
-  Lab VMs reach the internet, but not your home network or this server
+  Lab VMs reach each other, but not your home network, this server or, until you allow it, the internet
+  Firewall rules on this server keep the OpenCode VM from everything at home but LiteLLM, DNS and this server's API
 T
 free_disk=$(pvesm status --storage "$storage" | awk 'NR == 2 {print int($6 / 1048576)}')
 free_memory=$(awk '$1 == "MemAvailable:" {print int($2 / 1024)}' /proc/meminfo)
 echo "  Free now: $free_disk GB on $storage, $free_memory MB of memory"
 (( free_disk >= 60 )) || echo "  Note: that is little disk space. This needs up to 36 GB, and each lab VM up to 20 GB."
 (( free_memory >= 6144 )) || echo "  Note: that is little memory. The OpenCode VM takes up to 4 GB, and each lab VM 2 GB."
+! ip -d -j link show "$bridge" | jq -e '.[0].linkinfo.info_kind == "openvswitch"' >/dev/null || echo "  Note: $bridge is an Open vSwitch bridge, which passes this server's firewall. Only the VM's own firewall keeps it from your home network."
 [[ "$storage_type" != lvm ]] || echo "  Note: $storage is plain LVM, where snapshots usually don't work. --storage picks another."
 ! pvesh get /cluster/status --output-format json | jq -e 'any(.[]; .type == "cluster")' >/dev/null || echo "  Note: this server is in a cluster. Applying the lab's network reloads the network settings of every node, and any changes that wait there."
 [[ "$action" != dry-run ]] || { echo; echo "Dry run: nothing was changed."; exit 0; }
@@ -260,6 +301,9 @@ echo "$UBUNTU_IMAGE_SHA256  $work/ubuntu.qcow2" | sha256sum -c --quiet || die "t
 say "Making the lab network"
 # A bridge gives this server an IPv6 address on it by itself. These rules keep
 # lab VMs from reaching the server by that, or by any other address.
+# The second table is for the OpenCode VM, in case its own firewall is ever
+# passed. It looks at nothing but what comes out of that VM's home network card,
+# and keeps no state, so that no other guest is affected.
 cat >"/etc/$GUARD_RULES" <<N
 table inet opencode_lab_guard
 delete table inet opencode_lab_guard
@@ -272,10 +316,30 @@ table inet opencode_lab_guard {
     iifname != "$VNET" oifname "$VNET" drop
   }
 }
+table bridge opencode_lab_vm
+delete table bridge opencode_lab_vm
+table bridge opencode_lab_vm {
+  chain prerouting { type filter hook prerouting priority -300; policy accept; iifname "tap${vmid}i0" jump vm; }
+  chain vm {
+    ether type arp accept
+    ether type != ip drop
+    ip saddr != $vm_ip drop
+    # answers to devices that connected to the VM
+    tcp flags & (syn | ack) != syn accept
+    icmp type { echo-reply, destination-unreachable, time-exceeded } accept
+    ip daddr $host_ip tcp dport 8006 accept
+$guard_rule
+    ip daddr $dns meta l4proto { tcp, udp } th dport 53 accept
+    udp sport 41641 accept # Tailscale, straight to devices at home
+    ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } drop
+    ip daddr $net drop
+  }
+}
 N
+nft -c -f "/etc/$GUARD_RULES" || die "this server's firewall does not take the rules in /etc/$GUARD_RULES"
 cat >"/etc/systemd/system/$GUARD" <<U
 [Unit]
-Description=Keep OpenCode's lab VMs away from this server
+Description=Keep OpenCode's VMs away from this server and the home network
 DefaultDependencies=no
 After=local-fs.target nftables.service
 Before=network-pre.target shutdown.target
@@ -287,6 +351,7 @@ Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/sbin/nft -f /etc/$GUARD_RULES
 ExecStop=/usr/sbin/nft delete table inet opencode_lab_guard
+ExecStop=/usr/sbin/nft delete table bridge opencode_lab_vm
 
 [Install]
 WantedBy=sysinit.target
@@ -353,7 +418,7 @@ say "Setting up OpenCode in it"
 {
   printf '%s=%q\n' LAB_NET "$LAB_NET" LAN_IP "$vm_ip" ALLOW_FROM "$allow" ADMIN "$ADMIN" \
     PVE_NAME "$api_name" PVE_IP "$host_ip" PVE_NODE "$node" PVE_POOL "$POOL" PVE_STORAGE "$storage" PVE_TEMPLATE "$tmpl" PVE_FIRST_ID "$FIRST_ID" \
-    LITELLM_URL "$litellm"
+    LITELLM_URL "$litellm" HTTP_AT_HOME "$http"
 } >"$work/lab.env"
 printf '%s' "$PVE_USER!$TOKEN=$token" >"$work/token"
 printf '%s' "$litellm_key" >"$work/litellm-key"
@@ -369,5 +434,5 @@ trap 'rm -rf "$work"' EXIT
 cat <<T
 
 Done. Log in from your computer with:  ssh $ADMIN@$vm_ip
-To connect a phone, tablet or browser, run there:  sudo opencode-pair
+To connect a phone, tablet or browser, run there:  sudo $(if [[ "$http" == yes ]]; then echo opencode-pair; else echo opencode-tailscale; fi)
 T

@@ -27,7 +27,7 @@ class H(BaseHTTPRequestHandler):
         i=int(r[1]);p=r[2]
         if i not in vms:return s.out(None,500)
         v=vms[i]
-        if p=="/clone" and int(q["newid"]) in vms:return s.out(None,500)
+        if p=="/clone" and (int(q["newid"]) in vms or q.get("name")=="broken"):return s.out(None,500)
         if p=="/clone":
             j=int(q["newid"]);vms[j]={k:x for k,x in v.items() if k!="template"};vms[j]["name"]=q.get("name");vms[j]["description"]=q.get("description","");vms[j]["scsi0"]=f"local-lvm:vm-{j}-disk-0,discard=on,iothread=1,size=3584M";vms[j]["ide2"]=f"local-lvm:vm-{j}-cloudinit,media=cdrom,size=4M"
             if "pool" in q:pool[j]=q["pool"]

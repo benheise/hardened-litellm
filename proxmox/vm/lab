@@ -1,91 +1,179 @@
-#!/usr/bin/env bash
-# Manage the lab's VMs. OpenCode uses this, and so can you (sudo -iu opencode).
-#
-#   lab check                     does Proxmox accept the token?
-#   lab list                      the VMs that are there, and their addresses
-#   lab plan                      show what the files here would change, and keep that plan
-#   lab apply                     do exactly what the last plan showed
-#   lab ssh NAME [COMMAND...]     log in to a VM, or run a command in it
-#   lab copy FILE NAME:PATH       copy a file to a VM (or NAME:PATH FILE, from it)
-#   lab snapshot NAME SNAPSHOT    save a VM's state
-#   lab rollback NAME SNAPSHOT    go back to it; loses everything since
-#   lab delete-snapshot NAME SNAPSHOT
-#   lab start|stop NAME           stop is like pulling the plug
-#
-# VMs are made, changed and removed by editing vms.auto.tfvars.json in ~/lab,
-# then "lab plan" and "lab apply".
-set -euo pipefail
-conf=/etc/opencode-lab
-# shellcheck disable=SC1091
-. "$conf/lab.env"
-cd "$HOME/lab"
-die() { printf 'STOPPED: %s\n' "$*" >&2; exit 1; }
+#!/usr/bin/python3 -I
+"""Manage the lab's VMs. OpenCode uses this, and so can you (sudo -iu opencode).
 
-api() { # METHOD PATH [curl arguments]: prints .data; the token is on no command line
-  local method=$1 path=$2 out code; shift 2
-  out=$(printf 'header = "Authorization: PVEAPIToken=%s"\n' "$(cat "$conf/token")" |
-    curl -sS -m 60 --noproxy '*' -K - --cacert "$conf/ca.pem" --resolve "$PVE_NAME:8006:$PVE_IP" \
-      -X "$method" -w '\n%{http_code}' "$@" "https://$PVE_NAME:8006/api2/json$path") || die "can't reach Proxmox"
-  code=${out##*$'\n'}; out=${out%$'\n'*}
-  [[ "$code" == 200 ]] || die "Proxmox answered $code to $method $path: $(jq -r '[.message?, (.errors? // {} | tostring)] | join(" ")' <<<"$out" 2>/dev/null || printf %s "$out")"
-  jq '.data' <<<"$out"
-}
-run_task() { # METHOD PATH [curl arguments]: and wait for the end
-  local upid status i
-  upid=$(api "$@" | jq -r .)
-  for (( i = 0; i < 300; i++ )); do
-    status=$(api GET "/nodes/$PVE_NODE/tasks/$(jq -rn --arg u "$upid" '$u | @uri')/status")
-    if [[ "$(jq -r .status <<<"$status")" == stopped ]]; then
-      [[ "$(jq -r .exitstatus <<<"$status")" == @(OK|WARNINGS:*) ]] || die "Proxmox: $(jq -r .exitstatus <<<"$status")"
-      return 0
-    fi
-    sleep 1
-  done
-  die "Proxmox is still busy with this after 5 minutes: $upid"
-}
-vms() { api GET "/cluster/resources?type=vm" | jq --arg p "$PVE_POOL" '[.[] | select(.pool == $p)]'; }
-vmid() { vms | jq -er --arg n "$1" '[.[] | select(.name == $n) | .vmid] | if length == 1 then .[0] else empty end' || die "there is no lab VM '$1' (see: lab list)"; }
-host() { # NAME: user@address
-  local h
-  h=$(jq -er --arg n "$1" --arg net "$LAB_NET" '.vms[$n] // empty | "\(.user // "lab")@\($net).\(.address)"' vms.auto.tfvars.json) || die "there is no '$1' in vms.auto.tfvars.json"
-  [[ "$h" =~ ^[a-zA-Z_][a-zA-Z0-9_.-]*@[0-9.]+$ ]] || die "not a usable user or address: $h" # never an ssh option
-  echo "$h"
-}
-snap() { [[ "$1" =~ ^[A-Za-z][A-Za-z0-9_-]{1,39}$ ]] || die "not a usable snapshot name: $1"; }
-tofu() {
-  SSL_CERT_FILE=$conf/ca.pem PROXMOX_VE_ENDPOINT="https://$PVE_NAME:8006/" PROXMOX_VE_API_TOKEN=$(cat "$conf/token") \
-    TF_VAR_node=$PVE_NODE TF_VAR_pool=$PVE_POOL TF_VAR_storage=$PVE_STORAGE TF_VAR_template=$PVE_TEMPLATE TF_VAR_first_id=$PVE_FIRST_ID TF_VAR_lab_net=$LAB_NET \
-    TF_VAR_ssh_keys=$(jq -nc --rawfile a "$conf/admin.pub" --rawfile b "$HOME/.ssh/lab.pub" '[$a, $b | split("\n")[] | select(. != "")]') \
-    TF_IN_AUTOMATION=1 CHECKPOINT_DISABLE=1 command tofu "$@"
-}
+  lab list [--json]             the VMs that are there, whose they are, and how old
+  lab plan                      show what your file would change, and keep that plan
+  lab plan-json                 the last plan as JSON, for programs
+  lab apply                     do exactly what the last plan showed
+  lab cleanup DAYS              take VMs older than that out of your file, and plan
+  lab ssh NAME [COMMAND...]     log in to a VM, or run a command in it
+  lab copy FILE NAME:PATH       copy a file to a VM (or NAME:PATH FILE, from it)
+  lab snapshot NAME SNAPSHOT    save a VM's state
+  lab rollback NAME SNAPSHOT    go back to it; loses everything since
+  lab delete-snapshot NAME SNAPSHOT
+  lab start|stop NAME           stop is like pulling the plug
+  lab internet                  may lab VMs reach the internet now? on or off
+  lab check                     does Proxmox accept the token?
 
-cmd=${1:-help}; (( ! $# )) || shift
-need() { (( $1 )) || die "see: lab help"; }
-case "$cmd" in
-  init) tofu init -input=false -lockfile=readonly -no-color >/dev/null && echo "The lab folder is ready" ;;
-  check)
-    api GET "/pools/$PVE_POOL" >/dev/null
-    api GET "/nodes/$PVE_NODE/qemu/$PVE_TEMPLATE/config" >/dev/null
-    echo "Proxmox accepts the token" ;;
-  list)
-    vms | jq -r --arg net "$LAB_NET" --slurpfile f vms.auto.tfvars.json '
-      if length == 0 then "No lab VMs." else
-      (["ID", "NAME", "STATUS", "ADDRESS", "CORES", "MEMORY"] | @tsv),
-      (sort_by(.vmid)[] | [.vmid, .name, .status, ($f[0].vms[.name].address | if . then "\($net).\(.)" else "-" end), .maxcpu, "\(.maxmem / 1048576 | floor) MB"] | @tsv) end' ;;
-  plan) rm -f .plan; tofu plan -input=false -no-color -out=.plan "$@" ;;
-  apply)
-    (( ! $# )) || die "lab apply takes nothing: it does what the last \"lab plan\" showed"
-    [[ -f .plan ]] || die "run \"lab plan\" first, and look at what it shows"
-    mv .plan .applying # a plan is used once
-    tofu apply -input=false -no-color .applying; rm -f .applying ;;
-  ssh) need $(( $# >= 1 )); h=$(host "$1"); shift; exec ssh "$h" -- "$@" ;;
-  copy)
-    need $(( $# == 2 )); args=()
-    for a in "$@"; do if [[ "$a" == *:* ]]; then h=$(host "${a%%:*}"); args+=("$h:${a#*:}"); else args+=("$a"); fi; done
-    exec scp -r -- "${args[@]}" ;;
-  snapshot) need $(( $# == 2 )); snap "$2"; id=$(vmid "$1"); run_task POST "/nodes/$PVE_NODE/qemu/$id/snapshot" --data-urlencode "snapname=$2"; echo "Saved $1 as $2" ;;
-  rollback) need $(( $# == 2 )); snap "$2"; id=$(vmid "$1"); run_task POST "/nodes/$PVE_NODE/qemu/$id/snapshot/$2/rollback" --data-urlencode "start=1"; echo "$1 is back at $2" ;;
-  delete-snapshot) need $(( $# == 2 )); snap "$2"; id=$(vmid "$1"); run_task DELETE "/nodes/$PVE_NODE/qemu/$id/snapshot/$2"; echo "Deleted $2 of $1" ;;
-  start | stop) need $(( $# == 1 )); id=$(vmid "$1"); run_task POST "/nodes/$PVE_NODE/qemu/$id/status/$cmd" -d ""; echo "$1: $cmd done" ;;
-  *) sed -n '2,/^set/p' "$0" | sed '$d; s/^# \{0,1\}//' ;;
-esac
+Your VMs are made, changed and removed by editing ~/lab/vms.auto.tfvars.json,
+then "lab plan" and "lab apply". The work is done by lab-broker, as another user:
+this command has no access to Proxmox itself.
+"""
+import json, os, pwd, re, socket, subprocess, sys
+
+HOME = os.path.expanduser("~")
+FILE, PLAN, KEY = HOME + "/lab/vms.auto.tfvars.json", HOME + "/lab/.plan", HOME + "/.ssh/lab"
+
+
+def die(text, code=1):
+    print("STOPPED:", text, file=sys.stderr)
+    sys.exit(code)
+
+
+def vms():
+    try:
+        with open(FILE) as f:
+            return json.load(f)["vms"]
+    except FileNotFoundError:
+        die(f'{FILE} is missing. Start with: {{"vms": {{}}}}')
+    except (ValueError, KeyError, TypeError) as e:
+        die(f"{FILE} is not as it should be: {e!r}")
+
+
+def ask(quiet=False, **request):
+    """Returns (exit code, plan, text)."""
+    s = socket.socket(socket.AF_UNIX)
+    try:
+        s.connect("/run/opencode-lab.sock")
+        s.sendall(json.dumps(request).encode())
+        s.shutdown(socket.SHUT_WR)
+    except OSError as e:
+        die(f"can't reach the lab's service ({e}). You have to be in the group lab.")
+    code, plan, text = None, None, []
+    with s.makefile("r", encoding="utf-8", errors="replace", newline="\n") as answer:
+        for line in answer:
+            if line.startswith("\0exit "):
+                code = int(line.split()[1])
+            elif line.startswith("\0plan "):
+                plan = line.split()[1]
+            elif quiet:
+                text.append(line)
+            else:
+                print(line, end="", flush=True)
+    if code is None:
+        die("the lab's service stopped. See: journalctl -u 'lab-broker@*'")
+    return code, plan, "".join(text)
+
+
+def key():
+    if not os.path.exists(KEY):
+        os.makedirs(os.path.dirname(KEY), mode=0o700, exist_ok=True)
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "lab", "-f", KEY], check=True)
+    with open(KEY + ".pub") as f:
+        return f.read().strip()
+
+
+def make_plan():
+    if os.path.exists(PLAN):
+        os.unlink(PLAN)
+    code, plan, _ = ask(command="plan", vms=vms(), key=key())
+    if plan:
+        with open(PLAN, "w") as f:
+            f.write(plan)
+    sys.exit(code)
+
+
+def last_plan():
+    try:
+        with open(PLAN) as f:
+            return f.read().strip()
+    except FileNotFoundError:
+        die('run "lab plan" first, and look at what it shows')
+
+
+def host(name):
+    vm = vms().get(name)
+    if not isinstance(vm, dict):
+        die(f"there is no {name!r} in {FILE}")
+    user, address = vm.get("user", "lab"), vm.get("address")
+    if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", str(user)) or type(address) is not int or not 1 <= address <= 254:
+        die(f"{name}: not a usable user or address")  # never an ssh option
+    with open("/etc/opencode-lab/lab.env") as f:
+        net = re.search(r"^LAB_NET=([0-9.]+)$", f.read(), re.M)[1]
+    return f"{user}@{net}.{address}"
+
+
+# Lab VMs come and go at the same addresses, so their host keys are not kept.
+# They are on a network of their own, and no secret is sent to them.
+SSH = ["-F", "/dev/null", "-i", KEY, *(x for o in (
+    "IdentitiesOnly=yes", "StrictHostKeyChecking=no", "UserKnownHostsFile=/dev/null", "GlobalKnownHostsFile=/dev/null",
+    "LogLevel=ERROR", "ConnectTimeout=10", "ServerAliveInterval=15", "ForwardAgent=no") for x in ("-o", o))]
+
+
+def main():
+    args = sys.argv[1:]
+    command, rest = (args[0], args[1:]) if args else ("help", [])
+
+    def need(ok):
+        if not ok:
+            die("see: lab help", 2)
+
+    if command == "check":
+        need(not rest)
+        sys.exit(ask(command=command)[0])
+    if command == "internet":
+        need(not rest)  # only an administrator can change it: sudo lab-firewall internet on
+        with open("/etc/opencode-lab/internet") as f:
+            print(f.read().strip())
+        return
+    if command == "list":
+        need(rest in ([], ["--json"]))
+        sys.exit(ask(command=command, json=bool(rest))[0])
+    if command == "plan":
+        need(not rest)
+        make_plan()
+    if command == "plan-json":
+        need(not rest)
+        sys.exit(ask(command=command, plan=last_plan())[0])
+    if command == "apply":
+        need(not rest)  # it does what the last plan showed
+        plan = last_plan()
+        os.unlink(PLAN)
+        sys.exit(ask(command=command, plan=plan)[0])
+    if command == "cleanup":
+        need(len(rest) == 1 and rest[0].isdigit())
+        code, _, text = ask(quiet=True, command="list", json=True)
+        if code:
+            die(text.strip().removeprefix("STOPPED: "))
+        mine = vms()
+        me = pwd.getpwuid(os.getuid()).pw_name
+        old = [v["name"] for v in json.loads(text) if v["owner"] == me and v["days"] >= int(rest[0]) and v["name"] in mine]
+        if not old:
+            print(f"You have no lab VMs that are {rest[0]} days old.")
+            return
+        for name in old:
+            del mine[name]
+        with open(FILE + ".new", "w") as f:
+            json.dump({"vms": mine}, f, indent=2)
+            f.write("\n")
+        os.replace(FILE + ".new", FILE)
+        print("Taken out of the file:", ", ".join(old), flush=True)
+        make_plan()
+    if command == "ssh":
+        need(rest)
+        os.execvp("ssh", ["ssh", *SSH, host(rest[0]), "--", *rest[1:]])
+    if command == "copy":
+        need(len(rest) == 2)
+        ends = [f"{host(a.split(':', 1)[0])}:{a.split(':', 1)[1]}" if ":" in a else a for a in rest]
+        os.execvp("scp", ["scp", *SSH, "-r", "--", *ends])
+    if command in ("snapshot", "rollback", "delete-snapshot"):
+        need(len(rest) == 2)
+        sys.exit(ask(command=command, name=rest[0], snapshot=rest[1])[0])
+    if command in ("start", "stop"):
+        need(len(rest) == 1)
+        sys.exit(ask(command=command, name=rest[0])[0])
+    print(__doc__)
+    sys.exit(0 if command in ("help", "-h", "--help") else 2)
+
+
+main()
