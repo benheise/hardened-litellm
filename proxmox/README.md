@@ -115,4 +115,12 @@ It finds what the installer made, lists what it will delete, and waits until you
 
 ## Tested
 
-TESTED
+Not on a real Proxmox server yet. What was tested, on 2027-01-01:
+
+- **The token's limits**, with the permission code of Proxmox VE 9.3 itself: every call that OpenTofu and `lab` make is allowed, and 27 that must not be are refused, such as changing another VM, attaching its disk, or adding a network card. `ci/test-proxmox.sh` repeats this on GitHub with each change.
+- **The installer's commands**, against Proxmox 9.3's own definitions of their parameters, with a stand-in that answers them: a full run, a second run, refusals, and `--remove`.
+- **The OpenCode VM**, in an emulated machine with the same Ubuntu image: setup, setup again, a restart, pairing link, an update, and an update that fails and goes back.
+- **The networks**: a second VM in the lab reached public addresses, and neither the OpenCode VM's services nor anything in the home network. OpenCode's user reached LiteLLM and Proxmox's API and no other port at home. The server's rules for `lab0` were tried in network namespaces.
+- **Asking first**, with OpenCode 2.7.0 and a stand-in for the model: `lab list` ran, `lab apply` and commands hidden behind an allowed one had to be approved.
+
+**Not tested:** a real Proxmox server, so also no real clone, snapshot or network reload; the iPhone and iPad app; Tailscale; a real model; templates other than Ubuntu; a cluster.

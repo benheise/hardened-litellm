@@ -29,7 +29,9 @@ fi
 if [[ "$internet" == on ]]; then
   out="iifname \"$lab\" oifname \"$home\" ip daddr != @private accept"
   dns="iifname \"$lab\" meta l4proto { tcp, udp } th dport 53 accept"
-else out="" dns=""; fi
+else # refused rather than dropped, so that programs in the lab don't wait
+  out="" dns="iifname \"$lab\" meta l4proto { tcp, udp } th dport 53 reject"
+fi
 
 new=$(mktemp)
 trap 'rm -f "$new"' EXIT
@@ -60,7 +62,7 @@ table inet opencode_lab {
   chain forward {
     type filter hook forward priority filter; policy drop;
     $out
-    iifname "$lab" drop
+    iifname "$lab" reject
     oifname "$lab" ct state established,related accept
   }
   chain output {
