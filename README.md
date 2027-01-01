@@ -1,6 +1,6 @@
 # hardened-litellm
 
-Hardened [LiteLLM](https://docs.litellm.ai) and [Open WebUI](https://docs.openwebui.com) images and a stack that runs them on a Raspberry Pi 5 (arm64) or amd64, with a daily updater that verifies each release before it installs it and goes back if it doesn't work. LiteLLM is the gateway to the model providers; Open WebUI is the chat page in front of it, and optional. A small proxy lets LiteLLM connect to your providers and nowhere else. It follows the layout and update rules of `torproxy-hardened` and `pihole-hardened`.
+Hardened [LiteLLM](https://docs.litellm.ai) and [Open WebUI](https://docs.openwebui.com) images and a stack that runs them on a Raspberry Pi 5 (arm64) or amd64, with a daily updater that verifies each release before it installs it and goes back if it doesn't work. LiteLLM is the gateway to the model providers; Open WebUI is the chat page in front of it, and optional. A small proxy lets LiteLLM connect to your providers and nowhere else. [OpenCode](#opencode) on your computer can use it for coding, with an everyday and a private model. It follows the layout and update rules of `torproxy-hardened` and `pihole-hardened`.
 
 ## The LiteLLM image
 
@@ -51,6 +51,12 @@ LiteLLM holds your provider keys, so a break-in or a bad release could send them
 
 Its git tags look like `egress-v1.0.0-h2`. Its own workflow builds it with Chainguard's Go, whose signature is verified first, and rebuilds it weekly.
 
+## The Tinfoil proxy
+
+[Tinfoil](https://tinfoil.sh) runs open models inside secure hardware that its operators can't look into. Its own [proxy](https://github.com/tinfoilsh/tinfoil-proxy) (Apache-2.0) checks, before it sends anything, that the server is such hardware and runs a release that Tinfoil has published in a public log, and encrypts to that server only. It is optional, and runs next to LiteLLM once there is a Tinfoil key.
+
+The image holds that one Go program, a health check and the CA certificates, and uses about 10 MB of memory. Tinfoil's release is built from source with Chainguard's Go. Go checks the source and everything it uses against its public checksum log, and the build stops if the release's tag on GitHub names other code. It follows the same rules as the others: 72 hours after a release at the earliest, tested, scanned, signed, rebuilt weekly. Its git tags look like `tinfoil-v0.4.1-h1`.
+
 ## Install
 
 You need 64-bit Raspberry Pi OS (or Debian/Ubuntu), Docker with the compose plugin, and about 5 GB free disk; an SSD is better than an SD card for the database.
@@ -89,6 +95,60 @@ Afterwards, copy the files in `/opt/stacks/litellm/secrets` to your password man
 | See the results of the daily run | `journalctl -u litellm-update.service -n 50` |
 | Turn automatic updates off | `sudo systemctl disable --now litellm-update.timer` |
 
+### OpenCode
+
+OpenCode on your computer, as the Desktop app or in the terminal, sends everything to LiteLLM on the Pi, which holds the provider keys:
+
+| In OpenCode | Model | Goes to | USD per million tokens: in / cached / out |
+|---|---|---|---|
+| `pi-everyday/deepseek-everyday` (default) | DeepSeek V4.1 Flash 1214 | DeepInfra | 0.098 / 0.003 / 0.294 |
+| `pi-private/deepseek-private` | the same model | Tinfoil | 0.60 / 0.01 / 1.45 |
+| `pi-private/kimi-private` | Kimi K3.1 Pro | Tinfoil | 4 / 0.40 / 20 |
+| `pi-anthropic/...` | Claude Opus 5.6, Sonnet 5.6, Haiku 5.5 | Anthropic | its list price |
+| `pi-openai/...` | GPT-6.3 Astra, GPT-6.2 Sol | OpenAI | its list price |
+
+DeepInfra and Tinfoil prices are from 2027-01-01 and stand in `config.yaml`; correct them there when they change, because budgets count with them. Only providers that you store a key for show up.
+
+**1. On the Pi.** For a new or an existing stack:
+
+```sh
+git pull && sudo bash deploy/pi-updater/install.sh --opencode
+```
+
+It asks for the provider keys (Enter skips one), adds the models and hosts, restarts LiteLLM, and sends each provider one short request. If LiteLLM doesn't work with the new settings, the old ones are put back. It makes up to two LiteLLM keys in `/opt/stacks/litellm/secrets/opencode`, which can do nothing but ask models:
+
+- `LITELLM_KEY`: every model in the table.
+- `LITELLM_KEY_PRIVATE`: the private models only. It is there when Tinfoil runs.
+
+Each may spend 20 US dollars per 30 days; `--opencode-budget 40` changes that. The gateway's own limit of 25 dollars counts for both together (see [Budgets](#budgets)).
+
+After adding a provider later with `--set-key` (`DEEPINFRA_API_KEY`, `TINFOIL_API_KEY`, `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`), run `--opencode` again.
+
+**2. Reach the Pi from your computer.** LiteLLM listens on the Pi only. Pick one:
+
+- **SSH tunnel**, nothing to install. Keep this running while you work: `ssh -N -L 4000:127.0.0.1:4000 you@your-pi`. The address is `http://127.0.0.1:4000`.
+- **Tailscale**, better for daily use: encrypted, always on, and works away from home. With Tailscale on both, run `sudo tailscale serve --bg 4000` on the Pi. It prints the address, such as `https://your-pi.your-tailnet.ts.net`. Every device in your tailnet can then reach LiteLLM's sign-in page, unless your access rules say otherwise.
+- **Your LAN** with `--lan-ip` ([Reaching it](#reaching-it)): plain HTTP, so your code crosses the network unencrypted.
+
+**3. On your computer.** In a copy of this repository:
+
+```sh
+bash deploy/opencode/setup.sh                                        # macOS, Linux
+powershell -ExecutionPolicy Bypass -File deploy\opencode\setup.ps1    # Windows
+```
+
+With Tailscale, add the address (`setup.sh URL`, `setup.ps1 -Url URL`). It asks for one of the two keys (`sudo cat` it on the Pi), checks it, and writes `litellm-key` and `opencode.json` in `~/.config/opencode`. Settings that were there are saved and kept, but OpenCode's other providers are turned off, so that code can't go to one by mistake; `--keep-providers` leaves them on. Then quit OpenCode and start it again.
+
+**For sensitive work, use the private key.** Choosing a private model is not enough by itself: if you switch models in the middle of a session, the new one gets everything said so far, and OpenCode 1 can send text of a session to the default model to think of a name. With `LITELLM_KEY_PRIVATE`, LiteLLM refuses every other model, whatever OpenCode does. Run the setup script again to change keys.
+
+What "private" means here, and what it doesn't:
+
+- A private model never falls back to another provider. When Tinfoil is down, the request fails. The installer refuses a `config.yaml` with a fallback that would change that; keep it so when you edit the file.
+- The Pi still sees the prompts. Neither the egress proxy nor DeepInfra does. Tinfoil could only by publishing a release that reads them, which everyone could see in its log.
+- DeepInfra can read what you send to the everyday model. It says that it neither stores nor trains on it.
+- Anthropic and OpenAI handle prompts under their API terms.
+- OpenCode's own web tools, plugins and MCP servers connect from your computer, not through the Pi. A repository can also bring its own OpenCode settings, with other providers; for code you don't trust, start OpenCode with `OPENCODE_DISABLE_PROJECT_CONFIG=1`.
+
 ### Open WebUI's settings
 
 They are in `compose.yaml`, not in the browser: **a change on the admin settings pages is gone after the next restart**, including the one an update does. That keeps someone who gets into an admin session from loosening them for good. Accounts, chats, prompts and workspace models are data and stay. To keep browser changes instead, set `ENABLE_PERSISTENT_CONFIG: "true"`.
@@ -99,7 +159,7 @@ The model list shows every model LiteLLM knows for the providers in `config.yaml
 
 ### Allowed hosts
 
-`/opt/stacks/litellm/egress-allow.txt` lists where LiteLLM may connect: Anthropic, OpenAI, Gemini, and GitHub's file server for the price list. Remove the providers you don't use. After a change:
+`/opt/stacks/litellm/egress-allow.txt` lists where LiteLLM may connect: Anthropic, OpenAI, Gemini, DeepInfra, Tinfoil (`*.tinfoil.sh`), and GitHub's file server for the price list. Remove the providers you don't use. After a change:
 
 ```sh
 cd /opt/stacks/litellm && sudo docker compose restart egress
@@ -113,7 +173,7 @@ LiteLLM replaces keys that slip into a prompt, for example in a pasted log, with
 
 ### Provider keys
 
-Each key is one file in `secrets/litellm/`, named after its variable. For a provider other than Anthropic, OpenAI and Gemini, store its key with `--set-key`, add an entry to `config.yaml`, and add its address to `egress-allow.txt`.
+Each key is one file in `secrets/litellm/`, named after its variable. For a provider other than Anthropic, OpenAI, Gemini, DeepInfra and Tinfoil, store its key with `--set-key`, add an entry to `config.yaml`, and add its address to `egress-allow.txt`.
 
 ### Budgets
 
@@ -137,12 +197,12 @@ Only the Pi itself can connect by default. At install time, `--webui-lan-ip 192.
 
 The timer runs daily at about 06:15, after the Pi-hole and Tor proxy updates.
 
-It does the egress proxy, then LiteLLM, then Open WebUI, each by the steps below. If one fails, the others are still updated.
+It does the egress proxy, LiteLLM, the Tinfoil proxy and Open WebUI, as far as you run them, each by the steps below. If one fails, the others are still updated.
 
 1. It looks for releases with a higher version number than the running one. It never moves to a lower one by itself.
 2. It takes the newest that verifies and was signed at least 24 hours ago. The build has already waited 72 hours after upstream's release. One that is too young is passed over for the one before it. If a release fails verification, the run stops and reports.
 3. It checks that the running release works, downloads the image and saves the data: LiteLLM's database, or Open WebUI's accounts, chats and uploads.
-4. It switches, then checks that the new release runs, reaches its database and answers an authenticated request; for Open WebUI, that LiteLLM accepts its key; for the proxy, that it passes requests on to LiteLLM and refuses a host that isn't listed.
+4. It switches, then checks that the new release runs, reaches its database and answers an authenticated request; for Open WebUI, that LiteLLM accepts its key; for the proxy, that it passes requests on to LiteLLM and refuses a host that isn't listed; for the Tinfoil proxy, that it has a verified connection.
 5. If that fails, it puts back the old release **and the saved data**, because a new release changes the database layout. The failed release is not tried again on this host.
 
 A run cut short by a power loss is finished by the next one. Postgres is not updated automatically: Docker's official images have no signature this script could check, so it tells you when a newer build exists.
@@ -152,8 +212,9 @@ Set `NOTIFY_URL` (an ntfy topic, for example). Without it, failures only reach t
 ## What this does not protect against
 
 - **A poisoned release that is validly signed.** The malicious v1.107.0 of 2026-10-21 had a valid signature from the key used then. The waiting time (72 hours before a build, 24 before an update) is the defence, and it only helps if someone notices in time. Use `MODE=notify` if you want to approve each release yourself.
-- **This repository.** The Pi installs what `build.yml`, `webui.yml` and `egress.yml` on `main` sign. Anyone who can push to `main` can publish an image, so protect the branch and your GitHub account.
+- **This repository.** The Pi installs what `build.yml`, `webui.yml`, `egress.yml` and `tinfoil.yml` on `main` sign. Anyone who can push to `main` can publish an image, so protect the branch and your GitHub account.
 - **A compromised LiteLLM, completely.** It has to hold your provider keys and reach the providers. The proxy keeps it from sending the keys to just any server, but not from misusing them there, or from sending data to an attacker's own account at an allowed provider. Use keys made for this Pi, with low limits.
+- **The Tinfoil proxy, completely.** It shares LiteLLM's list of allowed hosts, and sees private prompts before they are encrypted. LiteLLM finds it by the name `tinfoil`, so don't connect containers that you don't trust to the stack's networks.
 - **Open WebUI's source.** It is taken as published. Neither its tags nor its images are signed, so the waiting time and the review by its other users are all there is.
 - **Your own network, from Open WebUI.** Its answers from the internet are blocked, but it can still open connections to services on the Pi itself, such as Pi-hole's admin page.
 - **Someone with root or Docker access on the Pi.** They can read everything.
@@ -222,4 +283,6 @@ Before the LiteLLM image was rebuilt, the installer and updater were also run wi
 
 `ci/test-install.sh` runs the installer itself with the published images and their real signatures on amd64 and arm64 machines, after each change to it and weekly: a new stack, a move from the first version, a move that fails and goes back, and the updater as its systemd service.
 
-**Not tested:** a real Pi; a real provider request; notifications to a real endpoint. The signatures of the published images are checked by the workflow that publishes them, with the same script that runs on the Pi.
+For OpenCode, the same script adds the models to an existing stack with made-up provider keys, which the providers have to refuse, stops a run halfway, and checks that a fallback for a private model is refused. `ci/smoke-test.sh` checks with a stand-in that private prompts reach only the Tinfoil proxy and fail without it. `ci/smoke-test-tinfoil.sh` has the real proxy verify a real Tinfoil server through the egress proxy. `ci/test-opencode.sh` runs the setup scripts on Linux, macOS and Windows. In an amd64 sandbox, OpenCode 1.19.6 and 2.7.0 in the terminal were each run through LiteLLM with stand-ins for all four providers; words from a private session, its title included, reached only the Tinfoil stand-in.
+
+**Not tested:** a real Pi; a real answer from a provider; the OpenCode Desktop app itself, which reads the same settings file; Tailscale; notifications to a real endpoint. The signatures of the published images are checked by the workflow that publishes them, with the same script that runs on the Pi.
