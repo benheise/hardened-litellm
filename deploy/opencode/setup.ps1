@@ -6,10 +6,14 @@ at the LiteLLM stack on the Pi. macOS and Linux: setup.sh.
 .DESCRIPTION
   powershell -ExecutionPolicy Bypass -File deploy\opencode\setup.ps1 [-Url URL] [-KeepProviders]
 
-Asks for the key that "install.sh --opencode" made on the Pi, checks it, and
+Asks for a key that "install.sh --opencode" made on the Pi, checks it, and
 writes two files in .config\opencode in your user folder: litellm-key, and the
 Pi's models in opencode.json. An opencode.json that is there is saved first,
 and its other settings are kept. Run it again after a change on the Pi.
+
+The key decides what OpenCode can use. With LITELLM_KEY that is every model.
+With LITELLM_KEY_PRIVATE it is the private ones only, and LiteLLM refuses the
+rest, whatever OpenCode does. Run this again with the other key to switch.
 
 .PARAMETER Url
 Where this computer reaches LiteLLM. Default http://127.0.0.1:4000, the near
@@ -34,7 +38,10 @@ if ($Url -notmatch '^(https://|http://(127\.0\.0\.1|localhost)(:|$))') {
 }
 $template = Join-Path $PSScriptRoot 'opencode.json'
 if (-not (Test-Path $template)) { Stop-Setup "$template is missing. Run this script from the complete folder." }
-$dir = Join-Path (Join-Path $HOME '.config') 'opencode'
+# Where OpenCode looks: its home folder is USERPROFILE.
+$userFolder = $HOME
+if ($env:USERPROFILE) { $userFolder = $env:USERPROFILE }
+$dir = Join-Path (Join-Path $userFolder '.config') 'opencode'
 $keyFile = Join-Path $dir 'litellm-key'
 $file = Join-Path $dir 'opencode.json'
 if (Test-Path (Join-Path $dir 'opencode.jsonc')) {
@@ -89,15 +96,18 @@ Set-Field $result 'share' $new.share
 if (-not $result.PSObject.Properties['provider']) { Set-Field $result 'provider' (New-Object PSObject) }
 foreach ($p in $all) { $result.provider.PSObject.Properties.Remove($p) }
 foreach ($p in $on) { Set-Field $result.provider $p $new.provider.$p }
+# A small model of another provider would get the start of each chat, for its title.
+$result.PSObject.Properties.Remove('small_model')
+$isPi = '^pi-(everyday|private|anthropic|openai)'
 if ($KeepProviders) {
-    if (-not $result.PSObject.Properties['model']) { Set-Field $result 'model' $model }
-    if ($result.PSObject.Properties['enabled_providers']) { Set-Field $result 'enabled_providers' @(@($result.enabled_providers) + $on | Select-Object -Unique) }
+    if (-not $result.PSObject.Properties['model'] -or $result.model -match $isPi) { Set-Field $result 'model' $model }
+    $others = @($result.enabled_providers | Where-Object { $_ -and $_ -notmatch $isPi })
+    if ($others.Count -eq 0) { $result.PSObject.Properties.Remove('enabled_providers') }
+    else { Set-Field $result 'enabled_providers' @($others + $on) }
 }
 else {
     Set-Field $result 'enabled_providers' @($on)
     Set-Field $result 'model' $model
-    # A small model of another provider would get the start of each chat, for its title.
-    $result.PSObject.Properties.Remove('small_model')
 }
 if ($result.PSObject.Properties['disabled_providers']) { Set-Field $result 'disabled_providers' @($result.disabled_providers | Where-Object { $on -notcontains $_ }) }
 
@@ -113,4 +123,10 @@ Write-Text $file (($result | ConvertTo-Json -Depth 50) + "`n")
 Write-Host "OpenCode now has these models from ${Url}:"
 foreach ($p in $on) { foreach ($m in (Get-Names $new.provider.$p.models)) { Write-Host ('  ' + $new.provider.$p.name + '  ' + $new.provider.$p.models.$m.name) } }
 if (-not $KeepProviders) { Write-Host "Its other providers are off (enabled_providers in $file)." }
+foreach ($name in 'agent', 'command', 'mode', 'plugin', 'mcp', 'experimental') {
+    if ($result.PSObject.Properties[$name]) {
+        Write-Host 'Note: your settings have agents, commands, plugins or MCP servers of their own. These can name another model or send code elsewhere; look them through.'
+        break
+    }
+}
 Write-Host 'Quit OpenCode completely and open it again.'

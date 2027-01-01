@@ -131,9 +131,10 @@ services:
     # Off unless .env has COMPOSE_PROFILES=tinfoil (install.sh --opencode writes it).
     profiles: [tinfoil]
     # Tinfoil's local proxy, built by this repository from source
-    # (tinfoil/Dockerfile). It checks that Tinfoil's server is the secure
-    # hardware and the published code it claims to be, and encrypts to that
-    # server only, so neither egress nor Tinfoil's operators can read a prompt.
+    # (tinfoil/Dockerfile). It checks that Tinfoil's server is secure hardware
+    # that runs a release which Tinfoil has published in a public log, and
+    # encrypts to that server only. So egress can't read a prompt, and Tinfoil
+    # could only with a release that everyone can see.
     # LiteLLM sends the API key with each request; nothing is stored here.
     # install.sh and the updater set the digest.
     image: ghcr.io/benheise/hardened-tinfoil-proxy@REPLACE_WITH_DIGEST
@@ -150,7 +151,7 @@ services:
     memswap_limit: 256m
     cpus: 1
     environment:
-      HTTPS_PROXY: http://egress:3128     # its only way out
+      HTTPS_PROXY: http://egress:3128     # its only way out, to the same hosts as LiteLLM
     # No published port: only LiteLLM can use it.
     networks:
       - litellm-egress

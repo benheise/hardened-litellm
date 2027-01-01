@@ -40,6 +40,14 @@ done < <(jq -r '.[] | select((.draft or .prerelease) | not) | select(.tag_name |
 [[ -n "$release" ]] || { echo "no Tinfoil proxy release from $floor on is due" >&2; exit 1; }
 [[ "$(printf '%s\n' "$floor" "$release" | sort -V | tail -1)" == "$release" ]] || { echo "$release is older than $floor" >&2; exit 1; }
 
+# Go's module proxy keeps the code that it saw first. If the tag was moved
+# since, what is built would not be what people see on GitHub.
+refs=$(git ls-remote https://github.com/tinfoilsh/tinfoil-proxy "refs/tags/$release" "refs/tags/$release^{}")
+commit=$(tail -1 <<<"$refs" | cut -f1) # an annotated tag has a second line, with the commit
+built_from=$(curl -fsS --retry 3 "https://proxy.golang.org/github.com/tinfoilsh/tinfoil-proxy/@v/$release.info" | jq -r '.Origin.Hash // empty')
+[[ "$commit" =~ ^[0-9a-f]{40}$ && "$commit" == "$built_from" ]] \
+  || { echo "the tag $release names ${commit:-no commit}, but Go's module proxy has ${built_from:-an unknown commit}. Not building anything" >&2; exit 1; }
+
 base=${BASE_IMAGE:-cgr.dev/chainguard/go}
 digest=$(docker buildx imagetools inspect "$base:latest" --format '{{json .Manifest}}' | jq -r .digest)
 [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "cannot resolve $base:latest" >&2; exit 1; }

@@ -10,7 +10,8 @@ cd "$(dirname "$0")/.."
 with=${1:?usage: test-opencode.sh bash|pwsh|powershell}
 py=$(command -v python3 || command -v python)
 t=$(mktemp -d)
-[[ "$with" != powershell ]] || t=$(cygpath -m "$t")
+windows=0
+if [[ "$with" != bash ]] && command -v cygpath >/dev/null; then windows=1 t=$(cygpath -m "$t"); fi
 trap 'kill $server 2>/dev/null || true; rm -rf "$t"' EXIT
 cat > "$t/server.py" <<'PY'
 import json, sys
@@ -47,7 +48,7 @@ run() { # KEY [URL] [keep]: sets rc and out
     args=(-Url "${args[@]}")
     [[ -z "${3:-}" ]] || args+=(-KeepProviders)
     local env=(HOME="$home" NO_PROXY=127.0.0.1)
-    [[ "$with" != powershell ]] || env+=(USERPROFILE="$(cygpath -w "$home")" HOMEDRIVE="${home%%:*}:" HOMEPATH="$(cygpath -w "$home" | cut -c3-)")
+    (( ! windows )) || env+=(USERPROFILE="$(cygpath -w "$home")" HOMEDRIVE="${home%%:*}:" HOMEPATH="$(cygpath -w "$home" | cut -c3-)")
     out=$(env "${env[@]}" "$with" -NoProfile -ExecutionPolicy Bypass -File deploy/opencode/setup.ps1 "${args[@]}" <<<"$1" 2>&1) || rc=$?
   fi
 }
@@ -80,6 +81,11 @@ claim "the Pi is not disabled" is '.disabled_providers == ["zen"]'
 claim "the old file is saved" bash -c "jq -e '.small_model == \"mine/b\"' '$file'.before-*"
 start keep; mkdir -p "$dir"; echo "$mine" > "$file"; run sk-all "$url" keep
 claim "keeping providers keeps the model too" is '.model == "mine/a" and (has("enabled_providers") | not) and (.provider | length == 5)'
+claim "but not a small model, which gets the start of each chat" is 'has("small_model") | not'
+run sk-all; run sk-private "$url" keep
+claim "keeping providers undoes an earlier run without it" is '(has("enabled_providers") | not) and .provider.mine and .model == "pi-private/kimi-private"'
+start agents; mkdir -p "$dir"; echo '{"agent": {"a": {"model": "mine/a"}}}' > "$file"; run sk-all
+claim "agents of your own are pointed out" test "$(grep -c "look them through" <<<"$out")" = 1
 
 start refused; mkdir -p "$dir"
 same() { [[ "$(cat "$file")" == "$before" && ! -e "$dir/litellm-key" ]]; }

@@ -3,8 +3,9 @@
 # nothing else. Tinfoil's own image has a shell and a package manager.
 #
 # The source comes through Go's module proxy, and "go install" checks it and
-# every package it uses against Go's public checksum log (sum.golang.org). So a
-# release tag that is moved to other code after its first use fails the build.
+# every package it uses against Go's public checksum log (sum.golang.org). So
+# everyone gets the same code for a release. ci/plan-tinfoil.sh checks that it is
+# the code that the release's tag on GitHub names.
 #
 # Build:  docker build -t hardened-tinfoil-proxy tinfoil
 # .github/workflows/tinfoil.yml publishes it, built with the newest Go from

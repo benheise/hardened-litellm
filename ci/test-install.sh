@@ -80,6 +80,31 @@ case "${1:-}" in
     sudo docker compose -p litellm -f $S/compose.yaml up -d --force-recreate egress litellm
     ! install --opencode || fail "OpenCode was set up without a provider key"
     for k in DEEPINFRA TINFOIL ANTHROPIC; do echo not-a-key | sudo bash deploy/pi-updater/install.sh --set-key ${k}_API_KEY; done
+
+    files() { sudo sha256sum $S/compose.yaml $S/config.yaml $S/egress-allow.txt; }
+    before=$(files)
+    sudo cp -p $S/config.yaml /tmp/config.yaml.ours
+    printf 'router_settings:\n  fallbacks: [{"*": ["anthropic/claude-haiku-5-5"]}]\n' | sudo tee -a $S/config.yaml >/dev/null
+    ! install --opencode || fail "a fallback for private models was accepted"
+    sudo cp -p /tmp/config.yaml.ours $S/config.yaml
+    [[ "$(files)" == "$before" ]] || fail "a refused run changed the stack"
+    ok "a fallback that would send private prompts elsewhere is refused"
+
+    install --opencode & run=$!
+    for (( i = 0; i < 900; i++ )); do
+      if sudo test -e $S/before-opencode/compose.yaml; then break; fi
+      kill -0 $run 2>/dev/null || break
+      sleep 0.2
+    done
+    sudo test -e $S/before-opencode/compose.yaml || fail "the run to stop ended too early"
+    sleep 3
+    sudo pkill -TERM -o -f '^bash deploy/pi-updater/install.sh --yes --opencode'
+    ! wait $run || fail "a stopped run reported success"
+    [[ "$(files)" == "$before" ]] || fail "a stopped run did not put the old files back"
+    sudo test ! -e $S/before-opencode || fail "before-opencode is left after going back"
+    [[ "$(api "$(master)" /v1/models -o /dev/null -w '%{http_code}')" == 200 ]] || fail "LiteLLM does not work after going back"
+    ok "a run that is stopped halfway puts the old settings back"
+
     out=$(install --opencode 2>&1) || { echo "$out"; fail "--opencode failed"; }
     echo "$out"
     for p in DeepInfra Anthropic; do
@@ -91,8 +116,11 @@ case "${1:-}" in
       want+=',"deepseek-private","kimi-private"'
       grep -Eq "Tinfoil does not answer .*: 401" <<<"$out" || fail "the request did not reach Tinfoil, which has to refuse the key"
       sudo litellm-update.sh --tinfoil --status || fail "the Tinfoil proxy does not work"
+      got=$(api "$(sudo cat $S/secrets/opencode/LITELLM_KEY_PRIVATE)" /v1/models | jq -c '[.data[].id] | sort')
+      [[ "$got" == '["deepseek-private","kimi-private"]' ]] || fail "the private key gives $got"
     else
       grep -q "no release of the Tinfoil proxy" <<<"$out" || fail "the Tinfoil proxy does not run"
+      echo "SKIP  the Tinfoil proxy and the private key: no image is published yet"
     fi
     got=$(api "$key" /v1/models | jq -c '[.data[].id] | sort')
     [[ "$got" == "$want]" ]] || fail "OpenCode's key gives $got"

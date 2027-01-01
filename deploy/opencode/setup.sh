@@ -10,10 +10,14 @@
 #   --keep-providers  leave OpenCode's other providers on. By default only the
 #                     Pi's are, so that code can't go to another one by mistake.
 #
-# Asks for the key that "install.sh --opencode" made on the Pi, checks it, and
+# Asks for a key that "install.sh --opencode" made on the Pi, checks it, and
 # writes two files in ~/.config/opencode: litellm-key, and the Pi's models in
 # opencode.json. An opencode.json that is there is saved first, and its other
 # settings are kept. Run it again after a change on the Pi.
+#
+# The key decides what OpenCode can use. With LITELLM_KEY that is every model.
+# With LITELLM_KEY_PRIVATE it is the private ones only, and LiteLLM refuses the
+# rest, whatever OpenCode does. Run this again with the other key to switch.
 #
 # Needs: curl, jq (part of macOS 15 and later).
 set -euo pipefail
@@ -86,16 +90,16 @@ if [ -s "$file" ]; then
     die "$file uses OpenCode 2's own format (\"providers\"), which can't be mixed with the one written here. Move the file away and run this again, or add the Pi by hand from $template."
 fi
 merged=$(jq -n --argjson old "$old" --argjson new "$new" --argjson keep "$keep" '
+  def pi: startswith("pi-everyday") or startswith("pi-private") or startswith("pi-anthropic") or startswith("pi-openai");
   $old + {"$schema": $new["$schema"], share: $new.share}
-  | .provider = (($old.provider // {} | with_entries(select(.key | IN("pi-everyday", "pi-private", "pi-anthropic", "pi-openai") | not))) + $new.provider)
+  | .provider = (($old.provider // {} | with_entries(select(.key | pi | not))) + $new.provider)
+  # A small model of another provider would get the start of each chat, for its title.
+  | del(.small_model)
+  | ([$old.enabled_providers[]? | select(pi | not)]) as $others
   | if $keep == 1 then
-      .model = ($old.model // $new.model)
-      | if $old.enabled_providers then .enabled_providers = ($old.enabled_providers + $new.enabled_providers | unique) else . end
-    else
-      .enabled_providers = $new.enabled_providers | .model = $new.model
-      # A small model of another provider would get the start of each chat, for its title.
-      | del(.small_model)
-    end
+      (if ($old.model // "pi-everyday" | pi) then .model = $new.model else . end)
+      | if $others == [] then del(.enabled_providers) else .enabled_providers = $others + $new.enabled_providers end
+    else .enabled_providers = $new.enabled_providers | .model = $new.model end
   | if .disabled_providers then .disabled_providers -= $new.enabled_providers else . end')
 
 mkdir -p "$dir"
@@ -105,9 +109,12 @@ if [ -s "$file" ]; then
   echo "Your settings so far are saved in $saved"
 fi
 printf %s "$key" >"$keyfile.new" && mv "$keyfile.new" "$keyfile"
-printf '%s\n' "$merged" >"$file.new" && mv "$file.new" "$file"
+printf '%s\n' "$merged" >"$file" # not by mv: the file can be a link
 
 echo "OpenCode now has these models from $url:"
 jq -r '.provider[] | .name as $p | .models[] | "  \($p)  \(.name)"' <<<"$new"
 [ "$keep" = 1 ] || echo "Its other providers are off (enabled_providers in $file)."
+if jq -e '[.agent, .command, .mode, .plugin, .mcp, .experimental | select(. != null and . != {} and . != [])] | length > 0' <<<"$old" >/dev/null; then
+  echo "Note: your settings have agents, commands, plugins or MCP servers of their own. These can name another model or send code elsewhere; look them through."
+fi
 echo "Quit OpenCode completely and open it again."
