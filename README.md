@@ -182,6 +182,15 @@ git pull && sudo bash deploy/pi-updater/install.sh
 
 Your keys, budgets, database and `config.yaml` stay. It saves the database first, and if LiteLLM doesn't work afterwards, it puts back the old setup and the saved database. LiteLLM is down for a few minutes. Your own changes to `compose.yaml` are lost, except the LAN address; the old files stay in `/opt/stacks/litellm/before-egress`. Add `--webui` to get Open WebUI in the same run.
 
+## Removing the first version
+
+```sh
+sudo bash deploy/pi-updater/remove.sh --dry-run
+sudo bash deploy/pi-updater/remove.sh
+```
+
+The first line only shows what would go. If the first version still runs, the script removes all of it, after saving the database, keys and settings in `/root/litellm-removed-...`. If the stack was moved to the hardened image already, it removes only what the first version left behind. `--all` removes the hardened stack too. Other stacks, Docker and cosign stay.
+
 ## Restoring by hand
 
 Backups are in `/var/lib/litellm-updater/backups` (the newest 7). They are on the same disk as the database, so copy them elsewhere now and then.
