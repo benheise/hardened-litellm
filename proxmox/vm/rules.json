@@ -1,0 +1,24 @@
+{
+  "update": "disable",
+  "share": "disabled",
+  "instructions": ["/etc/opencode/lab.md"],
+  "permissions": [
+    { "action": "shell", "resource": "*", "effect": "ask" },
+    { "action": "shell", "resource": "ls *", "effect": "allow" },
+    { "action": "shell", "resource": "git status *", "effect": "allow" },
+    { "action": "shell", "resource": "git diff", "effect": "allow" },
+    { "action": "shell", "resource": "git log", "effect": "allow" },
+    { "action": "shell", "resource": "lab check", "effect": "allow" },
+    { "action": "shell", "resource": "lab help", "effect": "allow" },
+    { "action": "shell", "resource": "lab list", "effect": "allow" },
+    { "action": "shell", "resource": "lab internet", "effect": "allow" },
+    { "action": "shell", "resource": "lab plan", "effect": "allow" },
+    { "action": "shell", "resource": "lab ssh *", "effect": "allow" },
+    { "action": "shell", "resource": "lab snapshot *", "effect": "allow" },
+    { "action": "shell", "resource": "lab cleanup *", "effect": "allow" },
+    { "action": "shell", "resource": "*>*", "effect": "ask" },
+    { "action": "external_directory", "resource": "*", "effect": "ask" },
+    { "action": "edit", "resource": "*", "effect": "ask" },
+    { "action": "edit", "resource": "*vms.auto.tfvars.json", "effect": "allow" }
+  ]
+}

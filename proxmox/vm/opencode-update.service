@@ -1,0 +1,9 @@
+[Unit]
+Description=Update OpenCode to its newest signed release
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/opencode-update
+TimeoutStartSec=30min

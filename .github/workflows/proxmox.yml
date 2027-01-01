@@ -1,0 +1,35 @@
+name: proxmox
+
+# Checks the OpenCode lab for Proxmox: the scripts, and the limits of its token
+# against Proxmox's own permission code. Publishes nothing.
+on:
+  push:
+    branches: ["**"]
+    paths: ["proxmox/**", "ci/proxmox/**", "ci/test-proxmox.sh", ".github/workflows/proxmox.yml"]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: proxmox-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lab:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: shellcheck -x -P . proxmox/install.sh proxmox/vm/{setup.sh,lab-firewall,opencode-update.sh,opencode-pair,opencode-tailscale,opencode-health} ci/test-proxmox.sh
+      - name: The OpenTofu that the VM gets
+        run: |
+          . proxmox/versions.env
+          curl -fsSL -o tofu.tgz "https://github.com/opentofu/opentofu/releases/download/v$TOFU_VERSION/tofu_${TOFU_VERSION}_linux_amd64.tar.gz"
+          echo "$TOFU_SHA256  tofu.tgz" | sha256sum -c
+          sudo tar -xzf tofu.tgz -C /usr/local/bin tofu
+          tofu fmt -check proxmox/lab
+      - run: sudo ci/test-proxmox.sh

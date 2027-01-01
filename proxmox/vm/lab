@@ -1,0 +1,179 @@
+#!/usr/bin/python3 -I
+"""Manage the lab's VMs. OpenCode uses this, and so can you (sudo -iu opencode).
+
+  lab list [--json]             the VMs that are there, whose they are, and how old
+  lab plan                      show what your file would change, and keep that plan
+  lab plan-json                 the last plan as JSON, for programs
+  lab apply                     do exactly what the last plan showed
+  lab cleanup DAYS              take VMs older than that out of your file, and plan
+  lab ssh NAME [COMMAND...]     log in to a VM, or run a command in it
+  lab copy FILE NAME:PATH       copy a file to a VM (or NAME:PATH FILE, from it)
+  lab snapshot NAME SNAPSHOT    save a VM's state
+  lab rollback NAME SNAPSHOT    go back to it; loses everything since
+  lab delete-snapshot NAME SNAPSHOT
+  lab start|stop NAME           stop is like pulling the plug
+  lab internet                  may lab VMs reach the internet now? on or off
+  lab check                     does Proxmox accept the token?
+
+Your VMs are made, changed and removed by editing ~/lab/vms.auto.tfvars.json,
+then "lab plan" and "lab apply". The work is done by lab-broker, as another user:
+this command has no access to Proxmox itself.
+"""
+import json, os, pwd, re, socket, subprocess, sys
+
+HOME = os.path.expanduser("~")
+FILE, PLAN, KEY = HOME + "/lab/vms.auto.tfvars.json", HOME + "/lab/.plan", HOME + "/.ssh/lab"
+
+
+def die(text, code=1):
+    print("STOPPED:", text, file=sys.stderr)
+    sys.exit(code)
+
+
+def vms():
+    try:
+        with open(FILE) as f:
+            return json.load(f)["vms"]
+    except FileNotFoundError:
+        die(f'{FILE} is missing. Start with: {{"vms": {{}}}}')
+    except (ValueError, KeyError, TypeError) as e:
+        die(f"{FILE} is not as it should be: {e!r}")
+
+
+def ask(quiet=False, **request):
+    """Returns (exit code, plan, text)."""
+    s = socket.socket(socket.AF_UNIX)
+    try:
+        s.connect("/run/opencode-lab.sock")
+        s.sendall(json.dumps(request).encode())
+        s.shutdown(socket.SHUT_WR)
+    except OSError as e:
+        die(f"can't reach the lab's service ({e}). You have to be in the group lab.")
+    code, plan, text = None, None, []
+    with s.makefile("r", encoding="utf-8", errors="replace", newline="\n") as answer:
+        for line in answer:
+            if line.startswith("\0exit "):
+                code = int(line.split()[1])
+            elif line.startswith("\0plan "):
+                plan = line.split()[1]
+            elif quiet:
+                text.append(line)
+            else:
+                print(line, end="", flush=True)
+    if code is None:
+        die("the lab's service stopped. See: journalctl -u 'lab-broker@*'")
+    return code, plan, "".join(text)
+
+
+def key():
+    if not os.path.exists(KEY):
+        os.makedirs(os.path.dirname(KEY), mode=0o700, exist_ok=True)
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "lab", "-f", KEY], check=True)
+    with open(KEY + ".pub") as f:
+        return f.read().strip()
+
+
+def make_plan():
+    if os.path.exists(PLAN):
+        os.unlink(PLAN)
+    code, plan, _ = ask(command="plan", vms=vms(), key=key())
+    if plan:
+        with open(PLAN, "w") as f:
+            f.write(plan)
+    sys.exit(code)
+
+
+def last_plan():
+    try:
+        with open(PLAN) as f:
+            return f.read().strip()
+    except FileNotFoundError:
+        die('run "lab plan" first, and look at what it shows')
+
+
+def host(name):
+    vm = vms().get(name)
+    if not isinstance(vm, dict):
+        die(f"there is no {name!r} in {FILE}")
+    user, address = vm.get("user", "lab"), vm.get("address")
+    if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,31}", str(user)) or type(address) is not int or not 1 <= address <= 254:
+        die(f"{name}: not a usable user or address")  # never an ssh option
+    with open("/etc/opencode-lab/lab.env") as f:
+        net = re.search(r"^LAB_NET=([0-9.]+)$", f.read(), re.M)[1]
+    return f"{user}@{net}.{address}"
+
+
+# Lab VMs come and go at the same addresses, so their host keys are not kept.
+# They are on a network of their own, and no secret is sent to them.
+SSH = ["-F", "/dev/null", "-i", KEY, *(x for o in (
+    "IdentitiesOnly=yes", "StrictHostKeyChecking=no", "UserKnownHostsFile=/dev/null", "GlobalKnownHostsFile=/dev/null",
+    "LogLevel=ERROR", "ConnectTimeout=10", "ServerAliveInterval=15", "ForwardAgent=no") for x in ("-o", o))]
+
+
+def main():
+    args = sys.argv[1:]
+    command, rest = (args[0], args[1:]) if args else ("help", [])
+
+    def need(ok):
+        if not ok:
+            die("see: lab help", 2)
+
+    if command == "check":
+        need(not rest)
+        sys.exit(ask(command=command)[0])
+    if command == "internet":
+        need(not rest)  # only an administrator can change it: sudo lab-firewall internet on
+        with open("/etc/opencode-lab/internet") as f:
+            print(f.read().strip())
+        return
+    if command == "list":
+        need(rest in ([], ["--json"]))
+        sys.exit(ask(command=command, json=bool(rest))[0])
+    if command == "plan":
+        need(not rest)
+        make_plan()
+    if command == "plan-json":
+        need(not rest)
+        sys.exit(ask(command=command, plan=last_plan())[0])
+    if command == "apply":
+        need(not rest)  # it does what the last plan showed
+        plan = last_plan()
+        os.unlink(PLAN)
+        sys.exit(ask(command=command, plan=plan)[0])
+    if command == "cleanup":
+        need(len(rest) == 1 and rest[0].isdigit())
+        code, _, text = ask(quiet=True, command="list", json=True)
+        if code:
+            die(text.strip().removeprefix("STOPPED: "))
+        mine = vms()
+        me = pwd.getpwuid(os.getuid()).pw_name
+        old = [v["name"] for v in json.loads(text) if v["owner"] == me and v["days"] >= int(rest[0]) and v["name"] in mine]
+        if not old:
+            print(f"You have no lab VMs that are {rest[0]} days old.")
+            return
+        for name in old:
+            del mine[name]
+        with open(FILE + ".new", "w") as f:
+            json.dump({"vms": mine}, f, indent=2)
+            f.write("\n")
+        os.replace(FILE + ".new", FILE)
+        print("Taken out of the file:", ", ".join(old), flush=True)
+        make_plan()
+    if command == "ssh":
+        need(rest)
+        os.execvp("ssh", ["ssh", *SSH, host(rest[0]), "--", *rest[1:]])
+    if command == "copy":
+        need(len(rest) == 2)
+        ends = [f"{host(a.split(':', 1)[0])}:{a.split(':', 1)[1]}" if ":" in a else a for a in rest]
+        os.execvp("scp", ["scp", *SSH, "-r", "--", *ends])
+    if command in ("snapshot", "rollback", "delete-snapshot"):
+        need(len(rest) == 2)
+        sys.exit(ask(command=command, name=rest[0], snapshot=rest[1])[0])
+    if command in ("start", "stop"):
+        need(len(rest) == 1)
+        sys.exit(ask(command=command, name=rest[0])[0])
+    print(__doc__)
+    sys.exit(0 if command in ("help", "-h", "--help") else 2)
+
+
+main()
