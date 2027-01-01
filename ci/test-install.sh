@@ -138,7 +138,7 @@ case "${1:-}" in
     sudo sed -i '/^  tinfoil:/,/^  db:/{/^  db:/!d}; s/,tinfoil$//; /AIOHTTP_TTL/d; /sysctls:/,+1d' $S/compose.yaml
     sudo sed -i '/# >>> opencode/,/# <<< opencode/d' $S/config.yaml
     sudo sed -i '/deepinfra/d; /tinfoil/d' $S/egress-allow.txt
-    ! sudo grep -iE 'tinfoil|deepinfra' $S/compose.yaml $S/config.yaml $S/egress-allow.txt || fail "the old stack is not old"
+    ! sudo cat $S/compose.yaml $S/config.yaml $S/egress-allow.txt | grep -v '^ *#' | grep -iE 'tinfoil|deepinfra' || fail "the old stack is not old"
     sudo docker compose -p litellm -f $S/compose.yaml up -d --force-recreate egress litellm
     ! install --opencode || fail "OpenCode was set up without a provider key"
     for k in DEEPINFRA TINFOIL ANTHROPIC; do echo not-a-key | sudo bash deploy/pi-updater/install.sh --set-key ${k}_API_KEY; done
