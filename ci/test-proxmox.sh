@@ -19,6 +19,7 @@ fail() { echo "FAIL  $*" >&2; exit 1; }
 t=$(mktemp -d)
 sock=/run/opencode-lab.sock code=/usr/local/lib/opencode-lab state=/var/lib/opencode-lab
 for user in labctl opencode pipe; do ! id "$user" >/dev/null 2>&1 || fail "there is a user $user already"; done
+! getent group lab >/dev/null || fail "there is a group lab already"
 for path in "$sock" "$code" "$state"; do [[ ! -e "$path" ]] || fail "$path is there already"; done
 clean() {
   kill "$api" "$listener" 2>/dev/null || true
@@ -76,7 +77,9 @@ lab apply >/dev/null
 has "$(lab list)" '^5010 +web1 +running +10\.77\.0\.10 +opencode +0$'
 has "$(lab plan)" "No changes"
 lab apply >/dev/null
-lab snapshot web1 clean; lab rollback web1 clean; lab delete-snapshot web1 clean; lab stop web1; lab start web1
+lab snapshot web1 clean; lab rollback web1 clean; lab delete-snapshot web1 clean; lab stop web1
+has "$(lab plan)" "No changes" # stopped VMs stay stopped
+lab start web1
 vms '{"vms": {"db": {"address": 11, "memory": 2048, "disk": 30}}}'
 has "$(lab plan)" "0 to add, 1 to change, 1 to destroy"
 lab apply >/dev/null
@@ -90,6 +93,8 @@ refused "user name" plan
 refused "usable user" ssh a true
 vms '{"vms": {"a": {"address": 12, "keys": ["x"]}}}'
 refused "unknown setting" plan
+vms '{"vms": {"a": {"address": 12, "template": 5011}}}'
+refused "not a template" plan
 echo "ok    lab and OpenTofu make, change and delete VMs"
 
 who=pipe

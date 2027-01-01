@@ -135,7 +135,7 @@ if [[ "$action" == allow-litellm ]]; then
   nft -c -f "/etc/$GUARD_RULES.new"
   mv "/etc/$GUARD_RULES.new" "/etc/$GUARD_RULES"
   nft -f "/etc/$GUARD_RULES"
-  echo "The OpenCode VM can now reach $litellm. Connect it there: sudo bash proxmox/vm/setup.sh --litellm $litellm"
+  echo "The OpenCode VM can now reach $litellm. Connect it there: sudo bash new/proxmox/vm/setup.sh --litellm $litellm"
   exit 0
 fi
 
@@ -188,7 +188,7 @@ if [[ "$action" == remove ]]; then
   systemctl disable -q --now "$GUARD" 2>/dev/null || true
   rm -f "/etc/systemd/system/$GUARD" "/etc/$GUARD_RULES"
   systemctl daemon-reload
-  echo "Removed."
+  echo "Removed. If the VM was in Tailscale, delete it there too: https://login.tailscale.com/admin/machines"
   exit 0
 fi
 
@@ -205,7 +205,7 @@ host_cidr=$(ip -4 -j addr show "${home_dev:-$bridge}" | jq -r '[.[].addr_info[] 
 [[ -n "$host_cidr" ]] || die "can't find this server's own address"
 [[ -n "$vlan" || "$home_dev" != "$bridge".* ]] || vlan=${home_dev#"$bridge".}
 [[ -z "$vlan" || "$vlan" =~ ^[0-9]{1,4}$ ]] || die "not a VLAN number: $vlan"
-[[ -n "$dns" ]] || dns=$(awk '$1 == "nameserver" && $2 ~ /^[0-9.]+$/ && $2 !~ /^127\./ {print $2; exit}' /etc/resolv.conf)
+[[ -n "$dns" ]] || dns=$(awk '$1 == "nameserver" && $2 ~ /^[0-9.]+$/ && $2 !~ /^(127|100\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7]))\./ {print $2; exit}' /etc/resolv.conf)
 host_ip=${host_cidr%/*}
 ask ip "Free, fixed address for the OpenCode VM, outside your router's DHCP range (this server is $host_cidr)" ""
 [[ "$ip" == */* || -z "$ip" ]] || ip+=/${host_cidr#*/}
@@ -321,7 +321,7 @@ delete table bridge opencode_lab_vm
 table bridge opencode_lab_vm {
   chain prerouting { type filter hook prerouting priority -300; policy accept; iifname "tap${vmid}i0" jump vm; }
   chain vm {
-    ether type arp accept
+    ether type arp arp saddr ip { 0.0.0.0, $vm_ip } accept
     ether type != ip drop
     ip saddr != $vm_ip drop
     # answers to devices that connected to the VM
@@ -330,7 +330,8 @@ table bridge opencode_lab_vm {
     ip daddr $host_ip tcp dport 8006 accept
 $guard_rule
     ip daddr $dns meta l4proto { tcp, udp } th dport 53 accept
-    udp sport 41641 accept # Tailscale, straight to devices at home
+    ip daddr { $host_ip, $gateway } drop
+    udp sport 41641 udp dport >= 1024 accept # Tailscale, straight to devices at home
     ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } drop
     ip daddr $net drop
   }
@@ -342,6 +343,8 @@ cat >"/etc/systemd/system/$GUARD" <<U
 Description=Keep OpenCode's VMs away from this server and the home network
 DefaultDependencies=no
 After=local-fs.target nftables.service
+# Restarting that one clears all rules, these too.
+PartOf=nftables.service
 Before=network-pre.target shutdown.target
 Wants=network-pre.target
 Conflicts=shutdown.target

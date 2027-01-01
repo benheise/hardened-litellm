@@ -17,7 +17,7 @@ You need Proxmox VE 9 on x86_64 with room for 2 cores, 4 GB of memory and 32 GB 
 In a root shell on the Proxmox server:
 
 ```sh
-apt install -y git jq nftables
+apt update && apt install -y git jq nftables
 git clone https://github.com/benheise/hardened-litellm && cd hardened-litellm
 bash proxmox/install.sh --dry-run    # asks for what it needs, shows what it would do, changes nothing
 bash proxmox/install.sh
@@ -43,7 +43,7 @@ Tailscale's certificate puts that name, and nothing else, in a public list. Mach
 Other ways, if you don't want Tailscale:
 
 - **From a computer with SSH:** `ssh -L 4096:127.0.0.1:4096 labadmin@192.168.1.50`, and in the VM `sudo opencode-pair http://localhost:4096`.
-- **Plain HTTP at home:** `bash proxmox/install.sh --http-at-home`, or later in the VM `sudo bash proxmox/vm/setup.sh --http-at-home yes` (`no` undoes it). OpenCode asks for its password, but anyone who can listen in on your network sees that and your work.
+- **Plain HTTP at home:** `bash proxmox/install.sh --http-at-home`, or later in the VM `sudo bash new/proxmox/vm/setup.sh --http-at-home yes` (`no` undoes it). OpenCode asks for its password, but anyone who can listen in on your network sees that and your work.
 
 Don't forward a port on your router, and don't use `opencode pair --remote`, which goes through a public relay: whoever gets in can run commands.
 
@@ -100,11 +100,11 @@ It checks first that the template has no card on another network. Then tell Open
 | **The Proxmox token** | The limit behind that, kept by Proxmox itself. It can create VMs in the pool `opencode-lab`, on one storage, by cloning the allowed templates, and change, start, stop, snapshot and delete VMs in that pool. Proxmox refuses everything else: other VMs, the OpenCode VM, the templates, the server, backups, permissions. |
 | **The network of lab VMs** | The token may not choose it. Proxmox runs a card without a bridge through the server's own network, past any separation, so the privilege to change cards (`VM.Config.Network`) is left out, and clones keep their template's card on `lab0`. |
 | **The way out of the lab** | `lab0` has no physical card, and firewall rules on the server (`opencode-lab-guard.service`) keep it from reaching the server. Only the OpenCode VM is connected to both sides, and its firewall passes nothing on, or public addresses only when you turn the internet on. |
-| **The OpenCode VM's network** | It reaches LiteLLM, DNS and Proxmox's API at home, and nothing else. This holds twice: in the VM's own firewall, and in rules on the Proxmox server that only look at this VM's traffic. They cover everything from the VM, so they also hold if someone becomes root in it. |
+| **The OpenCode VM's network** | It reaches LiteLLM, DNS and Proxmox's API at home, and nothing else. This holds twice: in the VM's own firewall, and in rules on the Proxmox server that only look at this VM's traffic, so they also hold if someone becomes root in it. One gap is left open then, for Tailscale's direct connections: UDP from port 41641 to ports above 1023 of home devices, but not of your router or the server. In your tailnet, the VM answers and opens no connections itself. |
 | **OpenCode's user** | No sudo. Its commands reach LiteLLM, the lab and the internet, and not Proxmox's API or anything else at home. It can't change its rules in `/etc/opencode`, the firewall, or its own program. |
 | **Asking first** | OpenCode asks before `lab apply`, a rollback, and any command that isn't on a short list. Good against mistakes. Don't count on it against a model that was talked into something: it is OpenCode checking itself. |
 
-What is downloaded is checked against a hash in `versions.env` (Ubuntu, OpenTofu), in `lab/.terraform.lock.hcl` (the Proxmox provider), or against npm's signature (OpenCode).
+What is downloaded is checked against a hash in `versions.env` (Ubuntu, OpenTofu), in `lab/.terraform.lock.hcl` (the Proxmox provider), or against npm's signature (OpenCode). Tailscale comes from its own signed package source, whose key is fetched over HTTPS.
 
 ### What it does not protect against
 
@@ -135,11 +135,13 @@ Tailscale: its updates come with Ubuntu's.
 
 ### More users
 
-Another program in this VM can have lab VMs too, as a Linux user of its own: `sudo usermod -aG lab NAME`, and add the name to `/etc/opencode-lab/agents` and run `sudo lab-firewall`, so that it is held to the same network limits as OpenCode. It uses the same `lab` command with its own `~/lab/vms.auto.tfvars.json`. Each user can change only its own VMs; the limit of 10 is for all together.
+Another program in this VM can have lab VMs too, as a Linux user of its own: `sudo usermod -aG lab NAME`, and add the name to `/etc/opencode-lab/agents` and run `sudo lab-firewall`, so that it is held to the same network limits as OpenCode. It uses the same `lab` command with its own `~/lab/vms.auto.tfvars.json`. Each user can change only its own VMs, though VMs of all users can reach each other; the limit of 10 is for all together.
 
 ### Backups
 
-The OpenCode VM belongs in your Proxmox backups: it holds the record of the lab VMs (`/var/lib/opencode-lab`). Without that, OpenCode no longer knows the VMs it made, and you would delete them in the web page.
+The OpenCode VM belongs in your Proxmox backups: it holds the record of the lab VMs (`/var/lib/opencode-lab`). Without that, OpenCode no longer knows the VMs it made, and you would delete them in the web page. Restore it under the same number (900), because the server's firewall rules are for that number. On another Proxmox server they don't exist.
+
+If you restart or reload the server's own `nftables` by hand, run `systemctl restart opencode-lab-guard` after it.
 
 ## Undo
 
@@ -149,7 +151,7 @@ Delete the lab VMs first, then on the Proxmox server:
 bash proxmox/install.sh --remove
 ```
 
-It finds what the installer made, lists what it will delete, and waits until you type `delete`.
+It finds what the installer made, lists what it will delete, and waits until you type `delete`. Delete the VM in [Tailscale](https://login.tailscale.com/admin/machines) too.
 
 ## Tested
 
@@ -157,8 +159,8 @@ Not on a real Proxmox server yet. What was tested, on 2027-01-01:
 
 - **The token's limits**, with the permission code of Proxmox VE 9.3 itself: every call that OpenTofu and `lab` make is allowed, and 27 that must not be are refused, such as changing another VM, attaching its disk, or adding a network card. `ci/test-proxmox.sh` repeats this on GitHub with each change.
 - **The installer's commands**, against Proxmox 9.3's own definitions of their parameters, with a stand-in that answers them: a full run, a second run, refusals, and `--remove`.
-- **The OpenCode VM**, in an emulated machine with the same Ubuntu image: setup, setup again, a restart, pairing link, an update, and an update that fails and goes back. After one restart, OpenCode crashed in its JavaScript engine and hung, perhaps because of the emulation; the check each minute was added for that, and brought it back.
-- **The networks**: a second VM in the lab reached public addresses, and neither the OpenCode VM's services nor anything in the home network. OpenCode's user reached LiteLLM and Proxmox's API and no other port at home. The server's rules for `lab0` were tried in network namespaces.
+- **The OpenCode VM**, in an emulated machine with the same Ubuntu image: setup, setup again, a restart, pairing link, plain HTTP on and off, two users asking for VMs, an update, and an update that fails and goes back. After one restart, OpenCode crashed in its JavaScript engine and hung, perhaps because of the emulation; the check each minute was added for that, and brought it back.
+- **The networks**: a second VM in the lab reached public addresses, and neither the OpenCode VM's services nor anything in the home network. OpenCode's user reached LiteLLM and no other port at home, and could read neither the token nor the record of the VMs. Only the token's user reached Proxmox's API. The server's rules for `lab0` and for the OpenCode VM were tried in network namespaces: the VM was held to its few addresses, and other guests were not affected.
 - **Asking first**, with OpenCode 2.7.0 and a stand-in for the model: `lab list` ran, `lab apply` and commands hidden behind an allowed one had to be approved.
 
-**Not tested:** a real Proxmox server, so also no real clone, snapshot or network reload; the iPhone and iPad app; Tailscale; a real model; templates other than Ubuntu; a cluster.
+**Not tested:** a real Proxmox server, so also no real clone, snapshot or network reload; the iPhone and iPad app; Tailscale (`opencode-tailscale` ran only with a stand-in); a real model; templates other than Ubuntu; a cluster.

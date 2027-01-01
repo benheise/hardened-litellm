@@ -102,6 +102,10 @@ bogus-priv
 stop-dns-rebind
 dhcp-range=$LAB_NET.200,$LAB_NET.250,12h
 D
+# OpenCode could let itself in with a key of its own, and run outside its service's limits.
+printf '# Written by proxmox/vm/setup.sh\nAllowUsers %s\n' "$ADMIN" >/etc/ssh/sshd_config.d/10-opencode-lab.conf
+sshd -t || die "the SSH server does not take its settings"
+systemctl try-reload-or-restart ssh
 grep -q '^conf-dir=/etc/dnsmasq.d' /etc/dnsmasq.conf || echo 'conf-dir=/etc/dnsmasq.d/,*.conf' >>/etc/dnsmasq.conf
 install -m 0755 "$here/lab-firewall" /usr/local/sbin/lab-firewall
 lab-firewall
@@ -133,7 +137,7 @@ systemctl stop lab-broker.socket 2>/dev/null || true
 for (( i = 0; ; i++ )); do # a change that is running finishes first
   systemctl list-units --no-legend 'lab-broker@*' | grep -q . || break
   (( i % 15 )) || echo "Waiting for a lab command to finish"
-  (( i < 300 )) || die "a lab command is still running: systemctl status 'lab-broker@*'"
+  (( i < 300 )) || { systemctl start lab-broker.socket; false; } || die "a lab command is still running: systemctl status 'lab-broker@*'"
   sleep 2
 done
 rm -rf "$code"

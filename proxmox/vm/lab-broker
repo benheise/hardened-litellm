@@ -11,7 +11,7 @@ root's, so the limits in main.tf hold, and nothing that a caller sends is run.
 Each Linux user has a list of its own; a plan covers all lists, with everybody
 else's as it was last applied.
 """
-import fcntl, hashlib, json, os, pwd, re, secrets, socket, ssl, struct, subprocess, sys, time
+import fcntl, hashlib, json, os, pwd, re, secrets, select, socket, ssl, struct, subprocess, sys, time
 import urllib.error, urllib.parse, urllib.request
 
 CONF, CODE, STATE = "/etc/opencode-lab", "/usr/local/lib/opencode-lab", "/var/lib/opencode-lab"
@@ -89,6 +89,9 @@ def check_list(vms):
             if key in NUMBERS:
                 if type(value) is not int or value < 1:
                     raise Stop(f"{name}: {key} has to be a whole number")
+                # The token could clone lab VMs too, and with that read another user's.
+                if key == "template" and 0 <= value - int(ENV["PVE_FIRST_ID"]) <= 255:
+                    raise Stop(f"{name}: {value} is a lab VM, not a template")
             elif key == "user":
                 if not isinstance(value, str) or not LOGIN.fullmatch(value):
                     raise Stop(f"{name}: not a usable user name")
@@ -166,14 +169,16 @@ def plan(out, caller, request):
     made = everyone.get(caller, {}).get("made", {})
     made = {name: made.get(name, {"time": 0, "keys": keys}) for name in vms}
     everyone[caller] = {"vms": vms, "made": made}
-    merged, addresses = {}, {}
+    merged, addresses, owner = {}, {}, {}
+    hint = "If {0}'s last apply was cut off, {0} has to plan and apply again first."
     for who, entry in everyone.items():
         for name, vm in entry["vms"].items():
             if name in merged:
-                raise Stop(f"there is a VM {name} of another user already")
+                raise Stop(f"another user has a VM {name} already")
             if vm["address"] in addresses:
-                raise Stop(f"address {vm['address']} is used twice: {name} and {addresses[vm['address']]}")
-            addresses[vm["address"]] = name
+                who = owner[vm["address"]] if who == caller else who
+                raise Stop(f"address {vm['address']} is used twice: {name} and {addresses[vm['address']]}. " + hint.format(who) * (who != caller))
+            addresses[vm["address"]], owner[vm["address"]] = name, who
             merged[name] = {**vm, "keys": entry["made"][name]["keys"]}
     for old in os.listdir(PLANS):  # one plan for each caller
         if old.startswith(caller + "."):
@@ -315,9 +320,11 @@ def main():
     caller = pwd.getpwuid(uid).pw_name
     out, code = Out(conn), 0
     try:
-        conn.settimeout(20)
-        data = b""
-        while chunk := conn.recv(65536):
+        data, end = b"", time.monotonic() + 20  # for all of it
+        while True:
+            conn.settimeout(max(end - time.monotonic(), 0.01))
+            if not (chunk := conn.recv(65536)):
+                break
             data += chunk
             if len(data) > MAX_REQUEST:
                 raise Stop("that is too much")
@@ -333,6 +340,10 @@ def main():
             except BlockingIOError:
                 out.say("Waiting for another lab command to finish")
                 fcntl.flock(lock, fcntl.LOCK_EX)
+                left = select.poll()
+                left.register(conn, 0)  # POLLHUP comes without asking
+                if left.poll(0):
+                    raise Stop("cancelled while it waited")
             command(out, caller, request)
     except Stop as e:
         out.say(f"STOPPED: {e}")

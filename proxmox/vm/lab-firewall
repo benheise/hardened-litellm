@@ -75,6 +75,8 @@ table inet opencode_lab {
   }
   chain output {
     type filter hook output priority filter; policy accept;
+    # This VM only answers devices in the tailnet. It opens nothing there.
+    oifname "tailscale0" ct state new reject
     meta skuid { "opencode"$agents } jump agent
     meta skuid "labctl" jump broker
   }

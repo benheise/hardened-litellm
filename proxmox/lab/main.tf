@@ -113,6 +113,10 @@ resource "proxmox_virtual_environment_vm" "lab" {
     }
   }
 
+  lifecycle {
+    ignore_changes = [started] # a VM that somebody stopped stays stopped
+  }
+
   # No network_device here: each VM keeps its template's card, on the lab's own
   # network. The token may not change it.
 }

@@ -6,7 +6,8 @@ ListenStream=/run/opencode-lab.sock
 SocketMode=0660
 SocketGroup=lab
 Accept=yes
-MaxConnections=20
+MaxConnections=40
+MaxConnectionsPerSource=8
 
 [Install]
 WantedBy=sockets.target

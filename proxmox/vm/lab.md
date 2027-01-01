@@ -31,9 +31,9 @@ To remove a VM, take it out of the file and do the same.
 
 - To rename a VM or to give its address to another one, remove the old one and apply, then add the new one and apply.
 - A change of cores or memory cuts the power of a running VM and starts it again, although the plan only says "update in-place". Tell the user, and run `lab ssh NAME 'sudo poweroff'` before you apply.
-- `lab apply` also starts VMs that were stopped.
+- `lab apply` leaves stopped VMs stopped. `lab start NAME` starts one.
 
-- There can be 10 lab VMs in all, with up to 8 cores, 16384 MB and 100 GB each. Other users of this VM may have some too: `lab list` shows whose they are. You can only change your own.
+- There can be 10 lab VMs in all, with up to 8 cores, 16384 MB and 100 GB each. Other users of this VM may have some too, and their names and addresses are taken: `lab list` shows whose they are. You can only change your own.
 - When a test is over, offer to delete its VMs. `lab cleanup 7` takes yours that are 7 days old or older out of the file and shows the plan.
 
 ## Using VMs

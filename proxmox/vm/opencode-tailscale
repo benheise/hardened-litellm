@@ -33,7 +33,15 @@ if ! command -v tailscale >/dev/null; then
   # Security updates of Ubuntu come by themselves; let Tailscale's too.
   echo 'Unattended-Upgrade::Origins-Pattern { "origin=Tailscale"; };' >/etc/apt/apt.conf.d/52tailscale
 fi
-systemctl enable -q --now tailscaled
+# Any user could ask Tailscale to connect to devices in the tailnet, past the
+# firewall's rules for that user. So only root may talk to it.
+install -d /etc/systemd/system/tailscaled.service.d
+printf '[Service]\nRuntimeDirectoryMode=0700\n' >/etc/systemd/system/tailscaled.service.d/opencode-lab.conf
+systemctl daemon-reload
+systemctl enable -q tailscaled
+systemctl restart tailscaled
+[[ "$(stat -c %a /run/tailscale)" == 700 ]] || { systemctl stop tailscaled; echo "STOPPED: /run/tailscale is open to other users, so OpenCode could get into your tailnet" >&2; exit 1; }
+for (( i = 0; i < 30; i++ )); do [[ "$(tailscale status --json 2>/dev/null | jq -r .BackendState)" =~ ^(|NoState|Starting)$ ]] || break; sleep 1; done
 
 if [[ "$(tailscale status --json | jq -r .BackendState)" != Running ]]; then
   echo "Open the link below and log in with your Tailscale account."
