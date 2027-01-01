@@ -59,7 +59,7 @@ s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); os.chown(sys.argv[1], 0,
 running = []
 while True:
     c, _ = s.accept()
-    running = [p for p in running if p.poll() is None] + [subprocess.Popen(["runuser", "-u", "labctl", "--", "env", "NO_PROXY=pve.test", sys.argv[2]], stdin=c, stdout=subprocess.DEVNULL)]
+    running = [p for p in running if p.poll() is None] + [subprocess.Popen(["runuser", "-u", "labctl", "--", sys.argv[2]], stdin=c, stdout=subprocess.DEVNULL)]
     c.close()
 P
 for (( i = 0; i < 50; i++ )); do [[ ! -S "$sock" ]] || break; sleep 0.1; done
