@@ -4,9 +4,10 @@
 #
 #   bash deploy/opencode/setup.sh [URL] [--keep-providers]
 #
-#   URL               where this computer reaches LiteLLM. Default
-#                     http://127.0.0.1:4000, the near end of an SSH tunnel
-#                     (README, "OpenCode").
+#   URL               where this computer reaches LiteLLM, such as
+#                     http://192.168.1.2:4000; install.sh on the Pi shows it.
+#                     Default http://127.0.0.1:4000, the near end of an SSH
+#                     tunnel (README, "OpenCode").
 #   --keep-providers  leave OpenCode's other providers on. By default only the
 #                     Pi's are, so that code can't go to another one by mistake.
 #
@@ -63,7 +64,7 @@ key=$(printf %s "$key" | tr -d '[:space:]')
 
 # The key goes in through a pipe, so that it is on no command line.
 answer=$(printf 'header = "Authorization: Bearer %s"\n' "$key" | curl -sS -m 20 -K - -w '\n%{http_code}' "$url/v1/models") ||
-  die "cannot reach LiteLLM at $url. Nothing was changed. If you use an SSH tunnel, open it first: ssh -N -L 4000:127.0.0.1:4000 you@your-pi"
+  die "cannot reach LiteLLM at $url. Nothing was changed. On your network, give the Pi's address: setup.sh http://192.168.1.2:4000. With an SSH tunnel, open it first: ssh -N -L 4000:127.0.0.1:4000 you@your-pi"
 code=${answer##*$'\n'} body=${answer%$'\n'*}
 case "$code" in
   200) ;;

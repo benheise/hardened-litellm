@@ -67,16 +67,16 @@ cd hardened-litellm
 sudo bash deploy/pi-updater/install.sh
 ```
 
-The installer asks before each change outside its own files. It makes the secrets, asks for your provider keys, verifies the newest releases, starts them in `/opt/stacks/litellm`, and turns on the daily updater. `--no-webui` leaves Open WebUI out, and `--webui` adds it later. `--help` lists the other options, such as `--webui-lan-ip`, `--webui-budget`, `--lan-ip`, `--notify URL`, `--soak-hours` and `--mode notify`.
+The installer asks before each change outside its own files. It makes the secrets, asks for your provider keys, verifies the newest releases, starts them in `/opt/stacks/litellm`, and turns on the daily updater. `--no-webui` leaves Open WebUI out, and `--webui` adds it later. LiteLLM can be used from your whole network unless you say no or give `--local-only` ([Reaching it](#reaching-it)). `--help` lists the other options, such as `--webui-lan-ip`, `--webui-budget`, `--lan-ip`, `--notify URL`, `--soak-hours` and `--mode notify`.
 
 Afterwards, copy the files in `/opt/stacks/litellm/secrets` to your password manager. Database backups don't contain them, and without `LITELLM_SALT_KEY` credentials stored in the database can't be read.
 
 ## Use
 
 - **Chat page:** `http://127.0.0.1:3000` on the Pi, user `admin@localhost`, first password in `/opt/stacks/litellm/secrets/webui/WEBUI_ADMIN_PASSWORD`. Change it after signing in. Nobody can sign up; add people under Settings > Users.
-- **Admin page:** `http://127.0.0.1:4000/ui` on the Pi, user `admin`, password = the master key (`sudo cat /opt/stacks/litellm/secrets/litellm/LITELLM_MASTER_KEY`). From another computer, run `ssh -L 4000:127.0.0.1:4000 you@your-pi` and open the same address there.
+- **Admin page:** `http://192.168.1.2:4000/ui` with your Pi's address, or `http://127.0.0.1:4000/ui` on the Pi, user `admin`, password = the master key (`sudo cat /opt/stacks/litellm/secrets/litellm/LITELLM_MASTER_KEY`). The master key opens everything, so sign in through an SSH tunnel ([Reaching it](#reaching-it)) if others use your network.
 - **A key for each app:** create virtual keys on the admin page, each with its own budget and model list. Never give an app the master key.
-- **Apps:** set the OpenAI-style base URL to `http://127.0.0.1:4000/v1` and use the virtual key. Models are named `provider/model`, for example `anthropic/claude-haiku-5-5`.
+- **Apps:** set the OpenAI-style base URL to `http://192.168.1.2:4000/v1`, with your Pi's address (on the Pi itself also `http://127.0.0.1:4000/v1`), and use the virtual key. Models are named `provider/model`, for example `anthropic/claude-haiku-5-5`.
 
 | To | Run |
 |---|---|
@@ -91,6 +91,8 @@ Afterwards, copy the files in `/opt/stacks/litellm/secrets` to your password man
 | Add or change a provider key | `sudo bash deploy/pi-updater/install.sh --set-key OPENAI_API_KEY` |
 | Change models or budgets | `sudoedit /opt/stacks/litellm/config.yaml`, then `cd /opt/stacks/litellm && sudo docker compose restart litellm` |
 | Update the installed scripts | `git pull && sudo bash deploy/pi-updater/install.sh` |
+| Open LiteLLM to your network, or after the Pi's address changed | `sudo bash deploy/pi-updater/install.sh --lan` |
+| Close it to your network | `sudo bash deploy/pi-updater/install.sh --local-only` |
 | Change updater settings | `sudoedit /etc/litellm-updater.env` |
 | See the results of the daily run | `journalctl -u litellm-update.service -n 50` |
 | Turn automatic updates off | `sudo systemctl disable --now litellm-update.timer` |
@@ -124,20 +126,22 @@ Each may spend 20 US dollars per 30 days; `--opencode-budget 40` changes that. T
 
 After adding a provider later with `--set-key` (`DEEPINFRA_API_KEY`, `TINFOIL_API_KEY`, `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`), run `--opencode` again.
 
-**2. Reach the Pi from your computer.** LiteLLM listens on the Pi only. Pick one:
+**2. Choose how your computer reaches the Pi.**
 
-- **SSH tunnel**, nothing to install. Keep this running while you work: `ssh -N -L 4000:127.0.0.1:4000 you@your-pi`. The address is `http://127.0.0.1:4000`.
-- **Tailscale**, better for daily use: encrypted, always on, and works away from home. With Tailscale on both, run `sudo tailscale serve --bg 4000` on the Pi. It prints the address, such as `https://your-pi.your-tailnet.ts.net`. Every device in your tailnet can then reach LiteLLM's sign-in page, unless your access rules say otherwise.
-- **Your LAN** with `--lan-ip` ([Reaching it](#reaching-it)): plain HTTP, so your code crosses the network unencrypted.
+- **Your network**, the default: `http://192.168.1.2:4000` with your Pi's address, which the installer shows at the end. It is not encrypted: on the way to the Pi, others on your network could read your code, prompts to the private models included, and the key.
+- **SSH tunnel**, encrypted. Keep this running while you work: `ssh -N -L 4000:127.0.0.1:4000 you@your-pi`. The address is then `http://127.0.0.1:4000`.
+- **Tailscale**, encrypted, always on, and works away from home. With Tailscale on both, run `sudo tailscale serve --bg 4000` on the Pi. It prints the address, such as `https://your-pi.your-tailnet.ts.net`. Every device in your tailnet can then reach LiteLLM's sign-in page, unless your access rules say otherwise.
 
 **3. On your computer.** In a copy of this repository:
 
 ```sh
-bash deploy/opencode/setup.sh                                        # macOS, Linux
-powershell -ExecutionPolicy Bypass -File deploy\opencode\setup.ps1    # Windows
+# macOS, Linux
+bash deploy/opencode/setup.sh http://192.168.1.2:4000
+# Windows
+powershell -ExecutionPolicy Bypass -File deploy\opencode\setup.ps1 -Url http://192.168.1.2:4000
 ```
 
-With Tailscale, add the address (`setup.sh URL`, `setup.ps1 -Url URL`). It asks for one of the two keys (`sudo cat` it on the Pi), checks it, and writes `litellm-key` and `opencode.json` in `~/.config/opencode`. Settings that were there are saved and kept, but OpenCode's other providers are turned off, so that code can't go to one by mistake; `--keep-providers` leaves them on. Then quit OpenCode and start it again.
+Use the address from step 2; without one, it takes the SSH tunnel's. It asks for one of the two keys (`sudo cat` it on the Pi), checks it, and writes `litellm-key` and `opencode.json` in `~/.config/opencode`. Settings that were there are saved and kept, but OpenCode's other providers are turned off, so that code can't go to one by mistake; `--keep-providers` leaves them on. Then quit OpenCode and start it again. If macOS asks whether OpenCode may find devices on your local network, allow it.
 
 **For sensitive work, use the private key.** Choosing a private model is not enough by itself: if you switch models in the middle of a session, the new one gets everything said so far, and OpenCode 1 can send text of a session to the default model to think of a name. With `LITELLM_KEY_PRIVATE`, LiteLLM refuses every other model, whatever OpenCode does. Run the setup script again to change keys.
 
@@ -181,7 +185,24 @@ The whole gateway stops at 25 US dollars per 30 days (`max_budget` in `config.ya
 
 ### Reaching it
 
-Only the Pi itself can connect by default. At install time, `--webui-lan-ip 192.168.1.2` (the Pi's address) also opens the chat page to your LAN, and `--lan-ip` LiteLLM's API and admin page; phones and laptops that only chat need just the first. On an existing stack, set `WEBUI_LAN_IP` and `WEBUI_ORIGINS`, or `LITELLM_LAN_IP`, in `.env` and uncomment the line in `compose.yaml`. That is plain HTTP, so passwords and chats cross the LAN unencrypted, and Docker's published ports bypass ufw. Don't forward the port on your router. For HTTPS, put a proxy or a VPN such as Tailscale in front, add its address to `WEBUI_ORIGINS`, and set the two variables that `compose.yaml` names. Containers on the same Pi can join the `litellm` network and use `http://litellm:4000` instead.
+**LiteLLM** answers on your network, at the Pi's own address and port 4000, and on the Pi itself. That is the default for a new stack. An existing one stays as it is until you run:
+
+```sh
+git pull && sudo bash deploy/pi-updater/install.sh --lan
+```
+
+`--lan-ip 192.168.1.2` picks another address of the Pi, and `--local-only` goes back to the Pi only. If LiteLLM doesn't work afterwards, the old setting is put back.
+
+- **Every request still needs a key**, but every device on your network can reach the sign-in page, guest and smart home devices included. Docker's published ports bypass ufw, so a ufw rule doesn't keep them out.
+- **It is plain HTTP.** Keys, prompts and the admin password cross your network unencrypted. For sensitive work, and for signing in as admin, use an SSH tunnel (`ssh -N -L 4000:127.0.0.1:4000 you@your-pi`, then `http://127.0.0.1:4000`) or a VPN such as Tailscale.
+- **Give the Pi a fixed address** in your router (often called a DHCP reservation). If the address changes, your devices can't reach LiteLLM until you run `--lan` again.
+- **Don't forward the port** on your router.
+
+The installer also sets `net.ipv4.ip_nonlocal_bind` in `/etc/sysctl.d/90-litellm-lan.conf`, so that LiteLLM starts when the Pi boots before the router has given it its address.
+
+**The chat page** is for the Pi only, unless you give `--webui-lan-ip 192.168.1.2` when it is installed. On an existing stack, set `WEBUI_LAN_IP` and `WEBUI_ORIGINS` in `.env` and uncomment the line in `compose.yaml`. This is plain HTTP too. For HTTPS, put a proxy or Tailscale in front, add its address to `WEBUI_ORIGINS`, and set the two variables that `compose.yaml` names.
+
+Containers on the same Pi can join the `litellm` network and use `http://litellm:4000` instead.
 
 ## What is hardened
 
@@ -290,7 +311,7 @@ The whole stack was also installed with `install.sh` in an amd64 sandbox, with a
 
 Before the LiteLLM image was rebuilt, the installer and updater were also run with LiteLLM's own images in an amd64 sandbox: an update killed halfway, a release made to crash at start, `--rollback`, and Postgres 17.11 to 17.12.
 
-`ci/test-install.sh` runs the installer itself with the published images and their real signatures on amd64 and arm64 machines, after each change to it and weekly: a new stack, a move from the first version, a move that fails and goes back, and the updater as its systemd service.
+`ci/test-install.sh` runs the installer itself with the published images and their real signatures on amd64 and arm64 machines, after each change to it and weekly: a new stack, a move from the first version, a move that fails and goes back, and the updater as its systemd service. It also opens LiteLLM to the network and closes it again, and tries to reach it from a second network device each time.
 
 For OpenCode, the same script adds the models to an existing stack with made-up provider keys, which the providers have to refuse, stops a run halfway, and checks that a fallback for a private model is refused. `ci/smoke-test.sh` checks with a stand-in that private prompts reach only the Tinfoil proxy and fail without it. `ci/smoke-test-tinfoil.sh` has the real proxy verify a real Tinfoil server through the egress proxy. `ci/test-opencode.sh` runs the setup scripts on Linux, macOS and Windows. In an amd64 sandbox, OpenCode 1.19.6 and 2.7.0 in the terminal were each run through LiteLLM with stand-ins for all four providers; words from a private session, its title included, reached only the Tinfoil stand-in.
 

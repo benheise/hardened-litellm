@@ -30,8 +30,12 @@
 #                       and restart LiteLLM. It asks for the key without
 #                       showing it (or reads it from a pipe).
 #   --dir PATH          folder for the stack (default /opt/stacks/litellm)
-#   --lan-ip ADDR       also publish port 4000 on this IPv4 address of the host
-#                       (default: this machine only). New stack only.
+#   --lan               let other devices on your network use LiteLLM, port 4000,
+#                       at this machine's address there. A new stack does this
+#                       unless you say no; an existing one only with this option.
+#                       Run it again when the address has changed.
+#   --lan-ip ADDR       the same, at this IPv4 address of the host
+#   --local-only        only this machine can use LiteLLM
 #   --no-webui          LiteLLM only
 #   --webui             add Open WebUI to a stack that runs without it
 #   --egress            put an existing stack that runs without the egress proxy
@@ -90,6 +94,8 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --set-key) SET_KEY=${2:?--set-key needs a name such as ANTHROPIC_API_KEY}; shift 2 ;;
     --dir) DIR=${2:?--dir needs a value}; shift 2 ;;
+    --lan) LAN_IP=auto; shift ;;
+    --local-only) LAN_IP=none; shift ;;
     --lan-ip) LAN_IP=${2:?--lan-ip needs an address}; shift 2 ;;
     --webui) WEBUI=1; shift ;;
     --egress) EGRESS=1; shift ;;
@@ -158,7 +164,8 @@ case "$DIR" in *[[:space:]]*) die "--dir must not contain spaces" ;; /*) ;; *) d
 DIR=${DIR%/}
 [ -n "$DIR" ] || die "--dir must not be /"
 for a in "$LAN_IP" "$WEBUI_LAN_IP"; do
-  [ -z "$a" ] || is_ipv4 "$a" || die "--lan-ip and --webui-lan-ip take an IPv4 address"
+  case "$a" in "" | auto | none) continue ;; esac
+  is_ipv4 "$a" || die "--lan-ip and --webui-lan-ip take an IPv4 address"
   [ "$a" != 0.0.0.0 ] || die "0.0.0.0 would open the port on every interface; give the host's LAN address"
 done
 [[ "$WEBUI_BUDGET" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "--webui-budget takes an amount in USD, such as 10"
@@ -218,6 +225,26 @@ case "$(uname -m)" in
   x86_64) ARCH=amd64 ;;
   *) die "unsupported CPU '$(uname -m)'. LiteLLM is built for arm64 and amd64 (a 64-bit OS is needed on a Raspberry Pi)." ;;
 esac
+lan_address() { # this host's address on the network that its router is in
+  local dev
+  dev=$(ip -4 route show default 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | grep -Ev '^(tun|tap|wg|ppp|tailscale)' | head -1 || true)
+  [ -n "$dev" ] || return 0
+  ip -4 -o addr show dev "$dev" scope global 2>/dev/null | awk '{sub(/\/.*/, "", $4); print $4; exit}'
+}
+is_private() { [[ "$1" =~ ^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.) ]]; }
+open_at() { # COMPOSE-FILE ENV-FILE: the addresses that port 4000 is published on
+  docker compose -p litellm --project-directory "$DIR" --env-file "$2" -f "$1" config --format json 2>/dev/null |
+    jq -r '.services | (.egress, .litellm) | .ports[]? | select(.target == 4000) | .host_ip // "every address"'
+}
+# Docker doesn't start a container on an address that this machine doesn't have
+# yet, such as at a boot before the router answers, and doesn't try again. This
+# lets it. It gives nobody more access.
+NONLOCAL=/etc/sysctl.d/90-litellm-lan.conf
+bind_early() {
+  echo "net.ipv4.ip_nonlocal_bind = 1 # LiteLLM starts before the network does (hardened-litellm)" >"$NONLOCAL"
+  chmod 0644 "$NONLOCAL"
+  sysctl -q -p "$NONLOCAL" >/dev/null 2>&1 || warn "net.ipv4.ip_nonlocal_bind could not be set: if this machine starts before your network, run --lan again."
+}
 on_this_host() {
   grep -qxF "$1" <<<"$(ip -4 -o addr show 2>/dev/null | awk '{sub(/\/.*/, "", $4); print $4}')" || die "$1 is not an address of this host."
 }
@@ -342,12 +369,25 @@ if [ "$NEW" = 1 ]; then
   ! docker volume inspect litellm_db-data >/dev/null 2>&1 ||
     die "the volume litellm_db-data is left from an earlier stack, and new secrets could not open it. Restore that stack's folder $DIR, or delete the volume if you don't need it."
   port_free 4000
-  if [ -n "$LAN_IP" ]; then
-    on_this_host "$LAN_IP"
-    warn "port 4000 on $LAN_IP is plain HTTP: keys and prompts cross your LAN unencrypted, and every device there can reach the sign-in page."
-    ask "Publish on $LAN_IP?" || die "nothing was changed. Run this again without --lan-ip."
+fi
+# Who can reach LiteLLM: LAN_IP is an address, "none" for this machine only, or
+# empty to leave an existing stack as it is.
+if [ "$LAN_IP" = auto ] || { [ "$NEW" = 1 ] && [ -z "$LAN_IP" ]; }; then
+  a=$(lan_address)
+  if is_private "$a"; then LAN_IP=$a
+  elif [ "$LAN_IP" = auto ]; then die "could not tell this machine's address on your network (found: ${a:-none}). Give it with --lan-ip."
+  else
+    warn "this machine has no private network address (found: ${a:-none}), so only it can use LiteLLM. --lan-ip sets another address."
+    LAN_IP=none
   fi
-elif [ -n "$LAN_IP" ]; then warn "--lan-ip is ignored: the ports are set in the existing stack."
+fi
+if [ -n "$LAN_IP" ] && [ "$LAN_IP" != none ]; then
+  on_this_host "$LAN_IP"
+  is_private "$LAN_IP" || warn "$LAN_IP is not a private network address: the internet may be able to reach it."
+  warn "http://$LAN_IP:4000 is not encrypted: LiteLLM keys and prompts can be read on your network, and every device there can reach the sign-in page."
+  if ! ask "Let the devices on your network use LiteLLM at $LAN_IP?"; then
+    if [ "$NEW" = 1 ]; then LAN_IP=none; else LAN_IP=""; fi
+  fi
 fi
 # Open WebUI: part of a new stack unless --no-webui; added to an existing one only with --webui.
 # WEBUI_PENDING: a new stack stopped before Open WebUI was added.
@@ -422,11 +462,12 @@ if [ "$NEW" = 1 ]; then
   fi
   install -m 0644 "$SRC/deploy/config.yaml" "$DIR/config.yaml"
   install -m 0644 "$SRC/deploy/egress-allow.txt" "$DIR/egress-allow.txt"
-  { echo COMPOSE_PROJECT_NAME=litellm; gateway_mode; [ -z "$LAN_IP" ] || echo "LITELLM_LAN_IP=$LAN_IP"; [ "$WEBUI" = 0 ] || echo WEBUI_PENDING=1; } >"$DIR/.env"
+  { echo COMPOSE_PROJECT_NAME=litellm; gateway_mode; [ "$LAN_IP" = none ] || echo "LITELLM_LAN_IP=$LAN_IP"; [ "$WEBUI" = 0 ] || echo WEBUI_PENDING=1; } >"$DIR/.env"
   t=$(mktemp)
   sed "s|$IMAGE@REPLACE_WITH_DIGEST|$IMAGE@$digest|; s|$EGRESS_IMAGE@REPLACE_WITH_DIGEST|$EGRESS_IMAGE@$egress_digest|" "$SRC/deploy/stack.yml" >"$t"
-  if [ -n "$LAN_IP" ]; then
+  if [ "$LAN_IP" != none ]; then
     lan_line LITELLM_LAN_IP "$t"
+    bind_early
   fi
 
   step "Starting it (the images are about 600 MB to download)"
@@ -443,6 +484,10 @@ if [ "$NEW" = 1 ]; then
 fi
 
 # --------------------------------------------- the proxy, for an existing stack
+# The move below starts the stack with the address in .env, which can be an old one.
+if [ "$NEW" = 0 ] && is_ipv4 "$LAN_IP"; then
+  sed -i "s/^LITELLM_LAN_IP=.*/LITELLM_LAN_IP=$LAN_IP/" "$DIR/.env" 2>/dev/null || true
+fi
 if [ "$NEW" = 0 ] && ! grep -q '^  egress:' "$FILE"; then
   if [ "$EGRESS" = 0 ]; then
     warn "this stack runs without the egress proxy, so LiteLLM can connect to anywhere. To add it, run this again with --egress."
@@ -534,6 +579,54 @@ if [ "$NEW" = 0 ] && ! grep -q '^  egress:' "$FILE"; then
     ok "LiteLLM works behind the proxy. Allowed hosts: $DIR/egress-allow.txt. The old files are in $old"
   fi
 elif [ "$EGRESS" = 1 ]; then ok "the egress proxy is part of the stack"
+fi
+
+# ------------------------------------------------- your network, existing stack
+if [ "$NEW" = 0 ] && [ -n "$LAN_IP" ]; then
+  if [ "$LAN_IP" = none ]; then step "Closing LiteLLM to your network"; else step "Opening LiteLLM to your network"; fi
+  port_of=egress
+  grep -q '^  egress:' "$FILE" || port_of=litellm
+  t=$(mktemp -d)
+  cp "$FILE" "$t/compose.old"; cp "$FILE" "$t/compose.yaml"
+  cat "$DIR/.env" >"$t/env.old" 2>/dev/null || true
+  grep -v '^LITELLM_LAN_IP=' "$t/env.old" >"$t/env" || true
+  if [ "$LAN_IP" = none ]; then
+    sed -i 's|^\( *\)- \("${LITELLM_LAN_IP:.*\)|\1# - \2|' "$t/compose.yaml"
+  else
+    echo "LITELLM_LAN_IP=$LAN_IP" >>"$t/env"
+    if ! grep -q '^ *\(# \)\{0,1\}- "${LITELLM_LAN_IP:' "$t/compose.yaml"; then
+      sed -i 's|^\( *\)- "127\.0\.0\.1:4000:4000".*|&\n\1- "${LITELLM_LAN_IP:?}:4000:4000"|' "$t/compose.yaml"
+    fi
+    sed -i 's|^\( *\)# - "${LITELLM_LAN_IP:|\1- "${LITELLM_LAN_IP:|' "$t/compose.yaml"
+  fi
+  docker compose -p litellm --project-directory "$DIR" --env-file "$t/env" -f "$t/compose.yaml" config -q 2>"$t/why" ||
+    die "$FILE has an unusual layout ($(tail -1 "$t/why")). Nothing was changed."
+  # What the file says in the end counts, also when someone has edited it.
+  want=127.0.0.1
+  [ "$LAN_IP" = none ] || want=$(printf '%s\n' 127.0.0.1 "$LAN_IP" | sort)
+  got=$(open_at "$t/compose.yaml" "$t/env" | sort)
+  [ "$got" = "$want" ] || die "$FILE has port lines of its own: port 4000 would be open at $(paste -sd' ' <<<"${got:-no address}"). Nothing was changed. Give the service $port_of only the port lines in $SRC/deploy/stack.yml and run this again."
+  lan_back() {
+    trap '' INT TERM HUP
+    { cat "$t/env.old" >"$DIR/.env" && cat "$t/compose.old" >"$FILE"; } || die "$1 AND the old files could not be put back. They are in $t."
+    docker compose -p litellm -f "$FILE" up -d "$port_of" >/dev/null 2>&1 || die "$1 The old settings are back, but could not be started: docker compose -p litellm -f $FILE up -d shows why."
+    rm -rf "$t"
+    die "$1 The old settings are back."
+  }
+  [ "$LAN_IP" = none ] || bind_early
+  trap 'lan_back "stopped before it was finished."' INT TERM HUP
+  # In this order, the two files fit together even if the power fails between them.
+  if [ "$LAN_IP" = none ]; then { cat "$t/compose.yaml" >"$FILE" && cat "$t/env" >"$DIR/.env"; } || lan_back "the new settings could not be written."
+  else { cat "$t/env" >"$DIR/.env" && cat "$t/compose.yaml" >"$FILE"; } || lan_back "the new settings could not be written."; fi
+  docker compose -p litellm -f "$FILE" up -d "$port_of" >/dev/null 2>"$t/why" || lan_back "the port could not be changed ($(tail -1 "$t/why"))."
+  wait_until_works "$port_of" 60 && wait_until_works litellm 60 || lan_back "LiteLLM did not work with the new settings."
+  if [ "$LAN_IP" != none ]; then
+    curl -fsS --noproxy "$LAN_IP" --retry 5 --retry-connrefused -m 10 -o /dev/null "http://$LAN_IP:4000/health/liveliness" 2>/dev/null || lan_back "LiteLLM does not answer at $LAN_IP."
+  fi
+  trap - INT TERM HUP
+  rm -rf "$t"
+  [ "$LAN_IP" != none ] || rm -f "$NONLOCAL" # the setting itself goes at the next boot
+  if [ "$LAN_IP" = none ]; then ok "only this machine can use LiteLLM now"; else ok "LiteLLM answers at http://$LAN_IP:4000"; fi
 fi
 
 # ------------------------------------------------------------------ Open WebUI
@@ -833,7 +926,8 @@ fi
 
 echo
 echo "Done."
-echo "  API:          http://127.0.0.1:4000${LAN_IP:+ and http://$LAN_IP:4000}"
+lan=$(open_at "$FILE" "$DIR/.env" | grep -vx 127.0.0.1 | head -1 || true)
+echo "  API:          http://${lan:-127.0.0.1}:4000$([ -n "$lan" ] || echo "   (this machine only; --lan opens it to your network)")"
 echo "  Admin page:   the same address with /ui, user \"admin\", password = the master key:"
 echo "                sudo cat $SECRETS/litellm/LITELLM_MASTER_KEY"
 if grep -q '^COMPOSE_PROFILES=.*webui' "$DIR/.env" 2>/dev/null; then
@@ -842,8 +936,10 @@ if grep -q '^COMPOSE_PROFILES=.*webui' "$DIR/.env" 2>/dev/null; then
   echo "                sudo cat $SECRETS/webui/WEBUI_ADMIN_PASSWORD   (change it after signing in)"
 fi
 if [ -e "$SECRETS/opencode/LITELLM_KEY" ]; then
-  echo "  OpenCode:     on your computer, run deploy/opencode/setup.sh (Windows: setup.ps1)"
-  echo "                from this repository. It asks for this key:"
+  echo "  OpenCode:     on your computer, in a copy of this repository:"
+  echo "                bash deploy/opencode/setup.sh${lan:+ http://$lan:4000}"
+  echo "                (Windows: deploy\\opencode\\setup.ps1${lan:+ -Url http://$lan:4000})"
+  echo "                It asks for this key:"
   echo "                sudo cat $SECRETS/opencode/LITELLM_KEY"
   if [ -e "$SECRETS/opencode/LITELLM_KEY_PRIVATE" ]; then
     echo "                or this one, with which it can use the private models only:"

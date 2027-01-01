@@ -33,9 +33,27 @@ healthy() { # the updater's own check, then its service as the timer starts it
   sudo systemctl start litellm-update.service || fail "the timer's service failed"
   sudo journalctl -u litellm-update.service -n 20 --no-pager -o cat
 }
+LAN=$(ip -4 route get 1.1.1.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')
+reachable() { # yes|no: from another "device", in a network namespace of its own behind this machine
+  local code
+  code=$(sudo ip netns exec device curl -s -m 10 -o /dev/null -w '%{http_code}' "http://$LAN:4000/health/liveliness" || true)
+  if [[ "$1" == yes ]]; then [[ "$code" == 200 ]] || fail "another device gets $code from http://$LAN:4000"
+  else [[ "$code" == 000 ]] || fail "another device gets $code from http://$LAN:4000, which should be closed"; fi
+}
+sudo ip netns add device
+sudo ip link add dev-host type veth peer name dev-in netns device
+sudo ip addr add 10.99.99.1/24 dev dev-host
+sudo ip link set dev-host up
+sudo ip -n device addr add 10.99.99.2/24 dev dev-in
+sudo ip -n device link set dev-in up
+sudo ip -n device route add default via 10.99.99.1
 case "${1:-}" in
   new)
     install
+    reachable yes
+    [[ "$(sudo ip netns exec device curl -s -m 10 -o /dev/null -w '%{http_code}' "http://$LAN:4000/v1/models")" == 401 ]] || fail "another device needs no key"
+    [[ "$(sudo ip netns exec device curl -s -m 10 -o /dev/null -w '%{http_code}' http://10.99.99.1:4000/health/liveliness || true)" == 000 ]] || fail "LiteLLM answers at an address other than $LAN"
+    ok "a new stack answers other devices at $LAN, only there, and only with a key"
     healthy
     ok "a new stack installs from the published images"
     ;;
@@ -71,7 +89,51 @@ case "${1:-}" in
     ok "the first version moves to this one, with Open WebUI, and the installer can run again"
     ;;
   opencode)
+    install --local-only
+    reachable no
+    ok "--local-only keeps LiteLLM to this machine"
+    install --lan
+    reachable yes
     install
+    reachable yes
+    install --local-only
+    reachable no
+    # As a stack whose compose.yaml has no line for it, and a port that is taken.
+    sudo sed -i '/LITELLM_LAN_IP/d' $S/compose.yaml
+    before=$(sudo sha256sum $S/compose.yaml $S/.env)
+    python3 -m http.server 4000 --bind "$LAN" >/dev/null 2>&1 & taken=$!
+    sleep 2
+    ! install --lan || fail "--lan on a port that is taken did not fail"
+    kill $taken
+    [[ "$(sudo sha256sum $S/compose.yaml $S/.env)" == "$before" ]] || fail "a failed --lan did not put the old files back"
+    for (( i = 0; i < 24; i++ )); do
+      code=$(api "$(master)" /v1/models -o /dev/null -w '%{http_code}' || true)
+      [[ "$code" != 200 ]] || break
+      sleep 5
+    done
+    [[ "$code" == 200 ]] || fail "LiteLLM does not work after a failed --lan"
+    sudo cp -p $S/compose.yaml /tmp/compose.yaml.ours
+    sudo sed -i 's|- "127.0.0.1:4000:4000"|- "4000:4000"|' $S/compose.yaml
+    ! install --local-only || fail "--local-only reported success on a port that is open everywhere"
+    sudo cp -p /tmp/compose.yaml.ours $S/compose.yaml
+    install --lan
+    reachable yes
+    # A boot before the network is there: the address is missing.
+    sudo ip link add late type dummy
+    sudo ip addr add 10.98.0.1/24 dev late
+    sudo ip link set late up
+    install --lan-ip 10.98.0.1
+    sudo ip link del late
+    sudo systemctl restart docker
+    for (( i = 0; i < 60; i++ )); do
+      if curl -fsS -m 5 http://127.0.0.1:4000/health/readiness >/dev/null 2>&1; then break; fi
+      sleep 5
+    done
+    (( i < 60 )) || fail "LiteLLM does not start while the network address is missing"
+    install --lan
+    reachable yes
+    ok "LiteLLM starts before the network does, and --lan repairs a changed address"
+    ok "an existing stack is opened to the network and closed again, and goes back when that fails"
     # As a stack from before: without the Tinfoil proxy and the new models.
     sudo sed -i '/^  tinfoil:/,/^  db:/{/^  db:/!d}; s/,tinfoil$//; /AIOHTTP_TTL/d; /sysctls:/,+1d' $S/compose.yaml
     sudo sed -i '/# >>> opencode/,/# <<< opencode/d' $S/config.yaml

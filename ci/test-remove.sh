@@ -18,7 +18,7 @@ state() { sudo docker ps -aq --no-trunc | sort; sudo docker volume ls -q | sort;
 gone() {
   local p
   for p in $S /etc/litellm-updater.env /usr/local/sbin/litellm-update.sh /usr/local/lib/litellm /var/lib/litellm-updater \
-    /etc/systemd/system/litellm-update.service /etc/systemd/system/litellm-update.timer; do
+    /etc/sysctl.d/90-litellm-lan.conf    /etc/systemd/system/litellm-update.service /etc/systemd/system/litellm-update.timer; do
     sudo test ! -e "$p" || fail "$p is left"
   done
   [[ -z "$(sudo docker ps -aq --filter label=com.docker.compose.project=litellm)$(sudo docker volume ls -q --filter name=litellm_)" ]] || fail "containers or data are left"

@@ -116,9 +116,10 @@ services:
       # Explicit IPv4 addresses only: a bare "4000:4000" listens on every
       # interface, IPv6 included, and Docker's published ports bypass ufw.
       - "127.0.0.1:4000:4000"
-      # LAN clients: set LITELLM_LAN_IP in .env to this host's LAN address and
-      # uncomment (install.sh --lan-ip does both). This is plain HTTP, so keys
-      # and prompts cross the LAN unencrypted (README, "Reaching it").
+      # For the devices on your network, at this host's address there, which is
+      # in .env. install.sh switches this on for a new stack, --lan for an
+      # existing one, and --local-only switches it off. It is plain HTTP, so keys
+      # and prompts cross the network unencrypted (README, "Reaching it").
       # - "${LITELLM_LAN_IP:?set LITELLM_LAN_IP to this host's LAN IPv4 address}:4000:4000"
     networks:
       - litellm-egress
