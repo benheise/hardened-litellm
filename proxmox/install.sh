@@ -242,6 +242,11 @@ This will create, on $node:
   Models come from ${litellm:-(not set up yet)}
   Lab VMs reach the internet, but not your home network or this server
 T
+free_disk=$(pvesm status --storage "$storage" | awk 'NR == 2 {print int($6 / 1048576)}')
+free_memory=$(awk '$1 == "MemAvailable:" {print int($2 / 1024)}' /proc/meminfo)
+echo "  Free now: $free_disk GB on $storage, $free_memory MB of memory"
+(( free_disk >= 60 )) || echo "  Note: that is little disk space. This needs up to 36 GB, and each lab VM up to 20 GB."
+(( free_memory >= 6144 )) || echo "  Note: that is little memory. The OpenCode VM takes up to 4 GB, and each lab VM 2 GB."
 [[ "$storage_type" != lvm ]] || echo "  Note: $storage is plain LVM, where snapshots usually don't work. --storage picks another."
 ! pvesh get /cluster/status --output-format json | jq -e 'any(.[]; .type == "cluster")' >/dev/null || echo "  Note: this server is in a cluster. Applying the lab's network reloads the network settings of every node, and any changes that wait there."
 [[ "$action" != dry-run ]] || { echo; echo "Dry run: nothing was changed."; exit 0; }

@@ -1,0 +1,7 @@
+[Unit]
+Description=Restart OpenCode if it does not answer
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/opencode-health
+TimeoutStartSec=3min

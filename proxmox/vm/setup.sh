@@ -108,6 +108,7 @@ fi
 say "Installing OpenCode"
 install -m 0755 "$here/opencode-update.sh" /usr/local/sbin/opencode-update
 install -m 0755 "$here/opencode-pair" /usr/local/sbin/opencode-pair
+install -m 0755 "$here/opencode-health" /usr/local/sbin/opencode-health
 install -m 0755 "$here/lab" /usr/local/bin/lab
 [[ -L /opt/opencode/current ]] || opencode-update --version "$OPENCODE_VERSION"
 ln -sfn /opt/opencode/current/opencode /usr/local/bin/opencode
@@ -168,10 +169,10 @@ install -m 0644 "$here/../lab/main.tf" "$here/../lab/.terraform.lock.hcl" "$conf
 as lab init
 
 grep -qF " $PVE_NAME" /etc/hosts || echo "$PVE_IP $PVE_NAME" >>/etc/hosts
-install -m 0644 "$here/opencode.service" "$here/opencode-update.service" "$here/opencode-update.timer" /etc/systemd/system/
+install -m 0644 "$here/opencode.service" "$here/opencode-update.service" "$here/opencode-update.timer" "$here/opencode-health.service" "$here/opencode-health.timer" /etc/systemd/system/
 systemctl daemon-reload
-systemctl enable -q opencode opencode-update.timer
-systemctl start opencode-update.timer
+systemctl enable -q opencode opencode-update.timer opencode-health.timer
+systemctl start opencode-update.timer opencode-health.timer
 systemctl restart opencode
 
 say "Checking"

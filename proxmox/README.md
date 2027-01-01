@@ -37,6 +37,21 @@ Scan it with OpenCode's iPhone or iPad app, or open the link in a browser. Run i
 
 **Away from home:** install [Tailscale](https://tailscale.com/docs/install/linux) in the VM, and run `sudo tailscale serve --bg 4096` there. That gives OpenCode an HTTPS address that only your own devices can open; pair with `sudo opencode-pair https://opencode.your-tailnet.ts.net`. Don't forward a port on your router, and don't use `opencode pair --remote`, which goes through a public relay: whoever gets in can run commands. At home, without Tailscale, the connection is plain HTTP with a password.
 
+### Try it with one lab VM
+
+Before you hand it to OpenCode, in the OpenCode VM:
+
+```sh
+sudo -iu opencode
+echo '{"vms": {"try1": {"address": 10}}}' > ~/lab/vms.auto.tfvars.json
+lab plan && lab apply
+lab ssh try1 uptime        # after a minute or so
+lab snapshot try1 clean && lab rollback try1 clean
+lab ssh try1 'timeout 5 bash -c "</dev/tcp/192.168.1.1/80" && echo REACHED || echo blocked'   # your router: has to say blocked
+echo '{"vms": {}}' > ~/lab/vms.auto.tfvars.json
+lab plan && lab apply      # deletes it
+```
+
 ## Use
 
 Open the folder `/home/opencode/lab` in OpenCode and ask for what you want:
@@ -88,7 +103,7 @@ What is downloaded is checked against a hash in `versions.env` (Ubuntu, OpenTofu
 
 ## Updates
 
-OpenCode: every night around 04:45, the newest 2.x release that is at least 72 hours old and signed by npm. If it doesn't start, the old version comes back with its data. A session that is running then is cut short. For a message to your phone, put `NOTIFY_URL=https://ntfy.sh/your-topic` in `/etc/opencode-lab/update.env`.
+OpenCode: every night around 04:45, the newest 2.x release that is at least 72 hours old and signed by npm. If it doesn't start, the old version comes back with its data. A session that is running then is cut short. A check each minute restarts OpenCode if it hangs. For a message to your phone, put `NOTIFY_URL=https://ntfy.sh/your-topic` in `/etc/opencode-lab/update.env`.
 
 Ubuntu in the OpenCode VM: security updates by themselves. It doesn't restart by itself, so restart it now and then. Lab VMs are yours to update or throw away.
 
@@ -119,7 +134,7 @@ Not on a real Proxmox server yet. What was tested, on 2027-01-01:
 
 - **The token's limits**, with the permission code of Proxmox VE 9.3 itself: every call that OpenTofu and `lab` make is allowed, and 27 that must not be are refused, such as changing another VM, attaching its disk, or adding a network card. `ci/test-proxmox.sh` repeats this on GitHub with each change.
 - **The installer's commands**, against Proxmox 9.3's own definitions of their parameters, with a stand-in that answers them: a full run, a second run, refusals, and `--remove`.
-- **The OpenCode VM**, in an emulated machine with the same Ubuntu image: setup, setup again, a restart, pairing link, an update, and an update that fails and goes back.
+- **The OpenCode VM**, in an emulated machine with the same Ubuntu image: setup, setup again, a restart, pairing link, an update, and an update that fails and goes back. After one restart, OpenCode crashed in its JavaScript engine and hung, perhaps because of the emulation; the check each minute was added for that, and brought it back.
 - **The networks**: a second VM in the lab reached public addresses, and neither the OpenCode VM's services nor anything in the home network. OpenCode's user reached LiteLLM and Proxmox's API and no other port at home. The server's rules for `lab0` were tried in network namespaces.
 - **Asking first**, with OpenCode 2.7.0 and a stand-in for the model: `lab list` ran, `lab apply` and commands hidden behind an allowed one had to be approved.
 

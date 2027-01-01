@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Restart OpenCode when it runs but doesn't answer. A crash can leave its process
+# hanging, which systemd takes for a running one. opencode-health.timer runs this
+# each minute.
+set -euo pipefail
+exec 9>/var/lib/opencode-update/lock
+flock -n 9 || exit 0 # an update stops and starts it on purpose
+systemctl is-active -q opencode || exit 0
+for (( i = 0; i < 4; i++ )); do
+  ! curl -s -o /dev/null -m 10 --noproxy '*' http://127.0.0.1:4096/ || exit 0
+  sleep 5
+done
+# A slow start is not a hang.
+since=$(systemctl show opencode -p ActiveEnterTimestampMonotonic --value)
+(( $(cut -d. -f1 /proc/uptime) - since / 1000000 > 90 )) || exit 0
+echo "OpenCode does not answer; restarting it"
+systemctl kill -s KILL opencode || true
+systemctl restart opencode
