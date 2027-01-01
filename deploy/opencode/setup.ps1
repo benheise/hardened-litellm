@@ -16,8 +16,9 @@ With LITELLM_KEY_PRIVATE it is the private ones only, and LiteLLM refuses the
 rest, whatever OpenCode does. Run this again with the other key to switch.
 
 .PARAMETER Url
-Where this computer reaches LiteLLM. Default http://127.0.0.1:4000, the near
-end of an SSH tunnel (README, "OpenCode").
+Where this computer reaches LiteLLM, such as http://192.168.1.2:4000;
+install.sh on the Pi shows it. Default http://127.0.0.1:4000, the near end of an
+SSH tunnel (README, "OpenCode").
 
 .PARAMETER KeepProviders
 Leave OpenCode's other providers on. By default only the Pi's are, so that code
@@ -66,7 +67,7 @@ catch {
     if ($_.Exception.PSObject.Properties['Response'] -and $_.Exception.Response) { $status = [int]$_.Exception.Response.StatusCode }
     if ($status -eq 401 -or $status -eq 403) { Stop-Setup 'LiteLLM does not accept this key. Nothing was changed.' }
     if ($status) { Stop-Setup "$Url answered with status $status, not as LiteLLM does. Nothing was changed." }
-    Stop-Setup "cannot reach LiteLLM at $Url. Nothing was changed. If you use an SSH tunnel, open it first: ssh -N -L 4000:127.0.0.1:4000 you@your-pi"
+    Stop-Setup "cannot reach LiteLLM at $Url. Nothing was changed. On your network, give the Pi's address: setup.ps1 -Url http://192.168.1.2:4000. With an SSH tunnel, open it first: ssh -N -L 4000:127.0.0.1:4000 you@your-pi"
 }
 $ids = @($answer.data | ForEach-Object { $_.id })
 

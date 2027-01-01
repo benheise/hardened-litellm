@@ -18,6 +18,10 @@ services:
     # version that runs.
     image: ghcr.io/benheise/hardened-litellm@REPLACE_WITH_DIGEST
     container_name: litellm
+    # It connects only to containers here. When one is gone, such as a stopped
+    # Tinfoil proxy, a request fails after seconds, not minutes.
+    sysctls:
+      net.ipv4.tcp_syn_retries: "2"
     restart: unless-stopped
     user: "65532:65532"
     read_only: true
@@ -50,6 +54,7 @@ services:
       HTTPS_PROXY: http://egress:3128
       HTTP_PROXY: http://egress:3128      # for a model server at home
       NO_PROXY: localhost,127.0.0.1,tinfoil
+      AIOHTTP_TTL_DNS_CACHE: "10"   # an update can give a container another address
       NO_DOCS: "True"                     # no public API browser
       NO_REDOC: "True"
       NO_OPENAPI: "True"
@@ -111,9 +116,10 @@ services:
       # Explicit IPv4 addresses only: a bare "4000:4000" listens on every
       # interface, IPv6 included, and Docker's published ports bypass ufw.
       - "127.0.0.1:4000:4000"
-      # LAN clients: set LITELLM_LAN_IP in .env to this host's LAN address and
-      # uncomment (install.sh --lan-ip does both). This is plain HTTP, so keys
-      # and prompts cross the LAN unencrypted (README, "Reaching it").
+      # For the devices on your network, at this host's address there, which is
+      # in .env. install.sh switches this on for a new stack, --lan for an
+      # existing one, and --local-only switches it off. It is plain HTTP, so keys
+      # and prompts cross the network unencrypted (README, "Reaching it").
       # - "${LITELLM_LAN_IP:?set LITELLM_LAN_IP to this host's LAN IPv4 address}:4000:4000"
     networks:
       - litellm-egress

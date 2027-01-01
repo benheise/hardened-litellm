@@ -48,7 +48,7 @@ UPDATER=/usr/local/sbin/litellm-update.sh
 STATE=/var/lib/litellm-updater
 UNITS=/etc/systemd/system
 FIRST_IMAGE=ghcr.io/berriai/litellm
-OWN_IMAGES="ghcr.io/benheise/hardened-litellm ghcr.io/benheise/hardened-open-webui ghcr.io/benheise/hardened-egress"
+OWN_IMAGES="ghcr.io/benheise/hardened-litellm ghcr.io/benheise/hardened-open-webui ghcr.io/benheise/hardened-egress ghcr.io/benheise/hardened-tinfoil-proxy"
 VOLUMES="litellm_db-data litellm_webui-data"
 docker info >/dev/null 2>&1 || die "Docker's service is not running. Start it (sudo systemctl start docker) and run this again."
 compose() { docker compose -p litellm -f "$FILE" --profile '*' "$@"; }
@@ -88,7 +88,7 @@ else
   # The Postgres image goes too, unless another container uses it: Docker refuses then.
   images=$(printf '%s\n%s' "$images" "$(sed -n 's/^ *image: \(postgres@sha256:[0-9a-f]\{64\}\) *$/\1/p' "$FILE")" | sed '/^$/d')
   add "$DIR/compose.yaml.first-version" "$DIR/compose.yaml.previous" "$DIR/.env" "$DIR/config.yaml" "$DIR/start.sh" \
-    "$DIR/egress-allow.txt" "$DIR/secrets" "$DIR/before-egress" "$CONF" "$CONF.first-version" "$UPDATER" /usr/local/lib/litellm "$STATE" \
+    "$DIR/egress-allow.txt" "$DIR/secrets" "$DIR/before-egress" "$DIR/before-opencode" /etc/sysctl.d/90-litellm-lan.conf "$CONF" "$CONF.first-version" "$UPDATER" /usr/local/lib/litellm "$STATE" \
     "$UNITS/litellm-update.service" "$UNITS/litellm-update.timer" "$UNITS/litellm-update.service.d" "$UNITS/litellm-update.timer.d"
   add "$FILE" # last, so that a run that was cut short can be repeated
 fi
