@@ -117,10 +117,7 @@ for m in deepseek-private kimi-private; do
   grep -Eqi '^x-litellm-response-cost: *[0-9.e-]*[1-9]' "$t/headers" || fail "$m has no price, so budgets don't count it"
 done
 ! grep private-prompt < <(docker logs litellm-egress 2>&1) || fail "a private prompt went through egress unencrypted"
-docker stop -t 1 smoke-tinfoil >/dev/null
-code=$(api "$key" /v1/chat/completions -m 120 -o "$t/answer" -w '%{http_code}' -d '{"model":"deepseek-private","messages":[{"role":"user","content":"private-prompt"}]}')
-[[ "$code" == [45]* ]] || fail "deepseek-private answered with status $code while the Tinfoil proxy was off: $(cat "$t/answer")"
-ok "private models go to the Tinfoil proxy, and fail without it instead of going elsewhere"
+ok "private models go to the Tinfoil proxy, and have a price"
 
 # Every address of this machine, those on Docker's networks included.
 docker exec -i -e "HOST_ADDRESSES=$(hostname -I)" litellm python - <<'PY' || fail "LiteLLM can reach what it should not, or not what it should"
@@ -154,9 +151,13 @@ print("\n".join(bad))
 sys.exit(bool(bad))
 PY
 ok "LiteLLM has no way out but the proxy, which refuses hosts that aren't listed"
-before=$(docker logs litellm 2>&1) # the next request fails, with a traceback
+before=$(docker logs litellm 2>&1) # the next two requests fail, with a traceback
 api "$key" /v1/chat/completions -d '{"model":"elsewhere","messages":[{"role":"user","content":"x"}]}' >/dev/null
 grep -q 'denied "elsewhere.example:443"' < <(docker logs litellm-egress 2>&1) || fail "a provider that isn't listed was not refused"
+docker stop -t 1 smoke-tinfoil >/dev/null
+code=$(api "$key" /v1/chat/completions -m 120 -o "$t/answer" -w '%{http_code}' -d '{"model":"deepseek-private","messages":[{"role":"user","content":"private-prompt"}]}')
+[[ "$code" == [45]* ]] || fail "deepseek-private answered with status $code while the Tinfoil proxy was off: $(cat "$t/answer")"
+ok "without the Tinfoil proxy, private models fail instead of going elsewhere"
 ! grep -E 'denied "?(raw|api|gen)[a-z.]*:443' < <(docker logs litellm-egress 2>&1) || fail "a listed host was refused"
 ok "LiteLLM's own requests go through the proxy"
 
