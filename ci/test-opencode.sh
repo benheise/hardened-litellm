@@ -16,7 +16,7 @@ trap 'kill $server 2>/dev/null || true; rm -rf "$t"' EXIT
 cat > "$t/server.py" <<'PY'
 import json, sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
-MODELS = {"sk-all": ["deepseek-everyday", "deepseek-private", "kimi-private", "anthropic/claude-opus-5-6", "openai/gpt-6.2-sol", "unknown"],
+MODELS = {"sk-all": ["deepseek-everyday", "glm-everyday", "deepseek-private", "kimi-private", "glm-private", "anthropic/claude-opus-5-6", "openai/gpt-6.2-sol", "unknown"],
           "sk-everyday": ["deepseek-everyday"], "sk-private": ["kimi-private"], "sk-none": ["unknown"]}
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
@@ -62,7 +62,7 @@ claim "and not in opencode.json" bash -c "! grep -q sk-all '$file'"
 claim "only the Pi's providers are on" is '.enabled_providers == ["pi-everyday", "pi-private", "pi-anthropic", "pi-openai"]'
 claim "the address is filled in" is "[.provider[].options.baseURL] | unique == [\"$url/v1\"]"
 claim "models that the key may not use are left out" is '.provider["pi-anthropic"].models | keys == ["anthropic/claude-opus-5-6"]'
-claim "private models are in a provider of their own" is '.provider["pi-private"].models | keys == ["deepseek-private", "kimi-private"]'
+claim "private models are in a provider of their own" is '.provider["pi-private"].models | keys == ["deepseek-private", "glm-private", "kimi-private"]'
 claim "the everyday model is the default, and sharing is off" is '.model == "pi-everyday/deepseek-everyday" and .share == "disabled"'
 claim "a list stays a list" is '.provider["pi-everyday"].models["deepseek-everyday"].modalities.output == ["text"]'
 [[ "$with" != bash ]] || claim "only you can read the key" test "$(ls -l "$dir/litellm-key" | cut -c1-10)" = -rw-------

@@ -1,0 +1,242 @@
+#!/usr/bin/python3 -I
+"""Coding pipelines: plan, your yes, build, test in a lab VM, review, your yes.
+
+  pipeline start private|everyday   start one in this Git repository; the task
+                                    comes from standard input
+  pipeline wait ID                  wait until it needs you or ends, up to 9 minutes
+  pipeline show ID [PART]           what it made so far; PART is task, brief, plan, build,
+                                    files, tests, review, diff or log
+  pipeline approve ID STEP          say yes to the plan or the result it waits with
+  pipeline change ID                say what should be different (standard input)
+  pipeline continue ID              go on after a pause
+  pipeline stop ID                  end it
+  pipeline fetch ID                 get the finished branch (approve does this too)
+  pipeline list [private|everyday]  all runs, with what each step cost
+"""
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+NAMES = ("private", "everyday")
+# What this runs has none of the caller's environment: a model can set variables.
+GIT = ["/usr/bin/git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
+ENV = {"PATH": "/usr/bin:/bin", "HOME": os.path.expanduser("~"), "LANG": "C.UTF-8", "GIT_TERMINAL_PROMPT": "0"}
+SOCKETS = "/run/pipeline-%s/sock"
+
+
+def die(text):
+    print(f"STOPPED: {text}", file=sys.stderr)
+    sys.exit(1)
+
+
+def call(name, request, upload=None, download=None):
+    s = socket.socket(socket.AF_UNIX)
+    try:
+        s.connect(SOCKETS % name)
+    except FileNotFoundError:
+        die(f"the {name} pipeline is not installed or not running. See: systemctl status pipeline@{name}")
+    except PermissionError:
+        die("run this as OpenCode's user: sudo -iu opencode")
+    except OSError as e:
+        die(f"can't reach the {name} pipeline ({e.strerror}). See: systemctl status pipeline@{name}")
+    with s, s.makefile("rwb") as f:
+        try:
+            if upload:
+                request["size"] = os.path.getsize(upload)
+            f.write(json.dumps(request).encode() + b"\n")
+            if upload:
+                with open(upload, "rb") as u:
+                    shutil.copyfileobj(u, f)
+            f.flush()
+        except OSError:
+            pass  # it refused; the reason follows
+        line = f.readline()
+        if not line:
+            die("the service gave no answer")
+        answer = json.loads(line)
+        if "error" in answer:
+            die(answer["error"])
+        if download:
+            left = answer["size"]
+            with open(download, "wb") as d:
+                while left:
+                    data = f.read(min(left, 1 << 20))
+                    if not data:
+                        die("the download was cut off")
+                    d.write(data)
+                    left -= len(data)
+        return answer
+
+
+def git(*args, check=True):
+    r = subprocess.run([*GIT, *args], env=ENV, capture_output=True, text=True)
+    if check and r.returncode:
+        die(f"git {args[0]}: {r.stderr.strip()}")
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def name_of(run_id):
+    name = run_id.rsplit("-", 1)[0]
+    if name not in NAMES:
+        die(f"no such run: {run_id}")
+    return name
+
+
+def text_in():
+    if sys.stdin.isatty():
+        print("Type it, then press Ctrl-D:", file=sys.stderr)
+    return sys.stdin.read()
+
+
+def start(name):
+    if name not in NAMES:
+        die("there is private and everyday")
+    top = git("rev-parse", "--show-toplevel", check=False)
+    if not top:
+        die("this folder is not in a Git repository")
+    head = git("rev-parse", "--verify", "-q", "HEAD", check=False)
+    if not head:
+        die("this repository has no commit yet")
+    if git("rev-parse", "--is-shallow-repository") == "true":
+        die("this is a shallow clone. Get the whole history first: git fetch --unshallow")
+    task = text_in()
+    if git("status", "--porcelain"):
+        print("Note: changes that are not committed are not part of this run.")
+    with tempfile.TemporaryDirectory() as t:
+        git("bundle", "create", "-q", f"{t}/b", "HEAD")
+        a = call(name, {"do": "start", "task": task, "head": head}, upload=f"{t}/b")
+    m = a["models"]
+    print(f"Started {a['id']}. {m['plan']} plans, {m['build']} builds, {m['review']} reviews.\nNext: pipeline wait {a['id']}")
+
+
+def summary(a):
+    cached = [n for n in a["tokens"].values()]
+    read, hit = sum(n[0] + n[1] for n in cached), sum(n[1] for n in cached)
+    print(f"{a['id']}: {a['status']}" + (f" at {a['step']}" if a["step"] else "") + f", {a['cost']:.2f} of {a['limit']:g} USD"
+          + (" (" + ", ".join(f"{k} {v:.2f}" for k, v in a["costs"].items()) + ")" if a["costs"] else "")
+          + (f", {100 * hit // read}% of the input from cache" if read else ""))
+
+
+def report(a, seen=None):
+    """What a person has to know at this point."""
+    summary(a)
+    run, name = a["id"], name_of(a["id"])
+    part = lambda p: call(name, {"do": "show", "id": run, "part": p})["parts"][p].strip()  # noqa: E731
+    change = f"To change something: pipeline change {run}"
+    if a["status"] == "waiting" and a["step"].startswith("plan"):
+        print(f"\n--- TASK\n{a['task']}\n\n--- PLAN\n{part('plan')}\n---")
+        if a["tests"] == "lab":
+            print("A yes also lets it make a lab VM for the tests, and delete it again.")
+        else:
+            print("There is no lab, so the result will NOT be tested.")
+        print(f"To approve the plan: pipeline approve {run} {a['step']}\n{change}")
+    elif a["status"] == "waiting" and a["step"].startswith("result"):
+        tests = "\n".join(part("tests").splitlines()[-15:])
+        print(f"\n--- WHAT WAS DONE\n{part('build')}\n\n--- FILES\n" + (part("files") or "(nothing changed)"))
+        print(f"\n--- TESTS (the end)\n{tests}\n\n--- REVIEW\n{part('review')}\n---")
+        print(f"The whole change: pipeline show {run} diff\nTo approve the result: pipeline approve {run} {a['step']}\n{change}")
+    elif a["status"] == "waiting":
+        print(f"\nIt tried as often as it may, and there are still problems.\n\n--- WHAT WAS DONE\n{part('build')}\n\n--- TESTS (the end)\n" + "\n".join(part("tests").splitlines()[-30:]) + f"\n\n--- REVIEW\n{part('review') or 'none of this build'}\n---")
+        print(f"To let it try again: pipeline continue {run}\nTo give it advice: pipeline change {run}\nTo end it, without a branch: pipeline stop {run}")
+    elif a["status"] == "paused":
+        print(f"Paused: {a['reason']}\nTo go on: pipeline continue {run}\nTo end it: pipeline stop {run}")
+    elif a["status"] == "done":
+        if git("rev-parse", "-q", "--verify", f"refs/heads/pipeline/{run}", check=False):
+            print(f"The work is the branch pipeline/{run}.")
+        else:
+            print(f"Done. To get the branch, in the repository it was started in: pipeline fetch {run}")
+    else:
+        print(f"Last: {a['last']}" + ("" if a["status"] == "stopped" else f"\nStill working. Next: pipeline wait {run}"))
+
+
+def wait(run):
+    name, end = name_of(run), time.time() + 540
+    while True:
+        a = call(name, {"do": "status", "id": run})
+        if a["status"] not in ("queued", "running"):
+            return report(a)
+        if time.time() > end:
+            summary(a)
+            print(f"Last: {a['last']}\nStill working. Next: pipeline wait {run}")
+            return
+        time.sleep(2)
+
+
+def fetch(run):
+    with tempfile.TemporaryDirectory() as t:
+        call(name_of(run), {"do": "fetch", "id": run}, download=f"{t}/b")
+        if not git("rev-parse", "--git-dir", check=False):
+            die(f"this folder is not in a Git repository. In the right one, run: pipeline fetch {run}")
+        branch = f"pipeline/{run}"
+        r = subprocess.run([*GIT, "fetch", "-q", f"{t}/b", f"{branch}:{branch}"], env=ENV, capture_output=True, text=True)
+        if r.returncode:
+            die(f"the branch could not be added here: {r.stderr.strip()}\nIs this the repository it was started in? There, run: pipeline fetch {run}")
+    print(f"The work is the branch {branch}. To look: git log -p -1 {branch}\nTo take it over: git merge {branch}")
+
+
+def main(args):
+    do, rest = (args[0], args[1:]) if args else ("help", [])
+    count = {"start": (1, 1), "wait": (1, 1), "show": (1, 2), "approve": (2, 2), "change": (1, 1), "continue": (1, 1), "stop": (1, 1), "fetch": (1, 1), "list": (0, 1)}
+    if do not in count or not count[do][0] <= len(rest) <= count[do][1]:
+        print(__doc__.strip())
+        sys.exit(0 if do in ("help", "-h", "--help") else 2)
+    if do == "start":
+        start(rest[0])
+    elif do == "wait":
+        wait(rest[0])
+    elif do == "fetch":
+        fetch(rest[0])
+    elif do == "list":
+        for name in rest or NAMES:
+            if name not in NAMES:
+                die("there is private and everyday")
+            try:
+                os.stat(SOCKETS % name)
+                there = True
+            except FileNotFoundError:
+                there = False
+            except PermissionError:
+                there = True  # call() explains it
+            if there:
+                for a in call(name, {"do": "list"})["runs"]:
+                    summary(a)
+                    print("  " + a["task"].splitlines()[0][:100])
+    else:
+        run, name = rest[0], name_of(rest[0])
+        if do == "show" and len(rest) == 2:
+            print(call(name, {"do": "show", "id": run, "part": rest[1]})["parts"][rest[1]])
+        elif do == "show":
+            report(call(name, {"do": "status", "id": run}))
+        elif do == "approve":
+            call(name, {"do": "approve", "id": run, "step": rest[1]})
+            if rest[1].startswith("result"):
+                for _ in range(60):
+                    a = call(name, {"do": "status", "id": run})
+                    if a["status"] not in ("queued", "running"):
+                        break
+                    time.sleep(1)
+                if a["status"] == "done":
+                    return fetch(run)
+                return report(a)
+            print(f"Approved. Next: pipeline wait {run}")
+        elif do == "change":
+            call(name, {"do": "change", "id": run, "text": text_in()})
+            print(f"Passed on. Next: pipeline wait {run}")
+        elif do == "continue":
+            call(name, {"do": "continue", "id": run})
+            print(f"Going on. Next: pipeline wait {run}")
+        elif do == "stop":
+            call(name, {"do": "stop", "id": run})
+            print("Stopped.")
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except KeyboardInterrupt:
+        sys.exit(130)

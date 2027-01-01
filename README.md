@@ -104,12 +104,14 @@ OpenCode on your computer, as the Desktop app or in the terminal, sends everythi
 | In OpenCode | Model | Goes to | USD per million tokens: in / cached / out |
 |---|---|---|---|
 | `pi-everyday/deepseek-everyday` (default) | DeepSeek V4.1 Flash 1214 | DeepInfra | 0.098 / 0.003 / 0.294 |
+| `pi-everyday/glm-everyday` | GLM-5.3 | DeepInfra | 0.563 / 0.125 / 2.50 |
 | `pi-private/deepseek-private` | the same model | Tinfoil | 0.60 / 0.01 / 1.45 |
 | `pi-private/kimi-private` | Kimi K3.1 Pro | Tinfoil | 4 / 0.40 / 20 |
+| `pi-private/glm-private` | GLM-5.3 | Tinfoil | 1.80 / 0.45 / 5.75 |
 | `pi-anthropic/...` | Claude Opus 5.6, Sonnet 5.6, Haiku 5.5 | Anthropic | its list price |
 | `pi-openai/...` | GPT-6.3 Astra, GPT-6.2 Sol | OpenAI | its list price |
 
-DeepInfra and Tinfoil prices are from 2027-01-01 and stand in `config.yaml`; correct them there when they change, because budgets count with them. Only providers that you store a key for show up.
+DeepInfra and Tinfoil prices are from 2027-01-01 and stand in `config.yaml`; correct them there when they change, because budgets count with them. DeepInfra's price for GLM-5.3 is a discount; its list price is 0.90 / 0.20 / 4.00. Only providers that you store a key for show up.
 
 **1. On the Pi.** For a new or an existing stack:
 
@@ -153,6 +155,10 @@ What "private" means here, and what it doesn't:
 - Anthropic and OpenAI handle prompts under their API terms.
 - To use OpenCode from a phone, tablet or browser, and to let it run test VMs on a Proxmox server, see [OpenCode VM for a Proxmox lab](proxmox/README.md).
 - OpenCode's own web tools, plugins and MCP servers connect from your computer, not through the Pi. A repository can also bring its own OpenCode settings, with other providers; for code you don't trust, start OpenCode with `OPENCODE_DISABLE_PROJECT_CONFIG=1`.
+
+### Coding pipelines
+
+[pipeline/](pipeline/README.md) adds `/pipeline-private` and `/pipeline-everyday` to the OpenCode in a Proxmox lab's VM: plan, your yes, build, test in a lab VM, review, your yes, each step with the model that suits it.
 
 ### Open WebUI's settings
 

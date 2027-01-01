@@ -20,6 +20,15 @@
           "modalities": { "input": ["text", "image"], "output": ["text"] },
           "limit": { "context": 1048576, "output": 65536 },
           "cost": { "input": 0.098, "output": 0.294, "cache_read": 0.003 }
+        },
+        "glm-everyday": {
+          "name": "GLM-5.3",
+          "tool_call": true,
+          "reasoning": true,
+          "interleaved": { "field": "reasoning_content" },
+          "modalities": { "input": ["text"], "output": ["text"] },
+          "limit": { "context": 1048576, "output": 65536 },
+          "cost": { "input": 0.563, "output": 2.5, "cache_read": 0.125 }
         }
       }
     },
@@ -48,6 +57,15 @@
           "modalities": { "input": ["text", "image"], "output": ["text"] },
           "limit": { "context": 1048576, "output": 131072 },
           "cost": { "input": 4, "output": 20, "cache_read": 0.4 }
+        },
+        "glm-private": {
+          "name": "GLM-5.3 (private)",
+          "tool_call": true,
+          "reasoning": true,
+          "interleaved": { "field": "reasoning_content" },
+          "modalities": { "input": ["text"], "output": ["text"] },
+          "limit": { "context": 1048576, "output": 65536 },
+          "cost": { "input": 1.8, "output": 5.75, "cache_read": 0.45 }
         }
       }
     },

@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Let a pipeline's user reach LiteLLM and, over SSH, lab VMs, and nothing else: not the internet, and not the rest of the home network. systemd runs
+# this each time before the pipeline starts.
+#
+#   pipeline-firewall private|everyday
+set -euo pipefail
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+name=$1
+user=pipeline-$name
+url=$(jq -er .litellm "/etc/opencode-pipeline/$name.json")
+host=${url#*://}; host=${host%%/*}
+case "$url" in *://*:*) port=${host##*:} ;; https:*) port=443 ;; *) port=80 ;; esac
+host=${host%:*}
+ip=$host
+[[ "$ip" =~ ^[0-9.]+$ ]] || ip=$(awk -v h="$host" '$2 == h {print $1}' /etc/opencode-pipeline/hosts)
+[[ -n "$ip" ]] || { echo "$host is not in /etc/opencode-pipeline/hosts; run pipeline/setup.sh again" >&2; exit 1; }
+lab=""
+if [[ -f /etc/opencode-lab/lab.env ]]; then
+  # shellcheck disable=SC1091
+  . /etc/opencode-lab/lab.env
+  lab="ip daddr $LAB_NET.0/24 tcp dport 22 accept"
+fi
+# A chain of its own that starts with "add", so that there is no moment without it.
+nft -f - <<N
+table inet pipeline_$name
+delete table inet pipeline_$name
+table inet pipeline_$name {
+  chain output {
+    type filter hook output priority filter; policy accept;
+    meta skuid "$user" jump only
+  }
+  chain only {
+    ct state established,related accept
+    ip daddr $ip tcp dport $port accept
+    $lab
+    # OpenCode talks to itself over this. Names can't be looked up (pipeline@.service).
+    oifname "lo" tcp dport != { 22, 53, 4096 } accept
+    reject
+  }
+}
+N
