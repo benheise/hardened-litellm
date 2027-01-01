@@ -2,6 +2,38 @@
 # Never write a key here. A key goes in its own file (README, "Provider keys").
 
 model_list:
+  # >>> opencode: install.sh --opencode adds the lines up to "<<< opencode" to an older file
+  # The everyday model. DeepInfra can read a prompt while it answers, and says
+  # that it neither keeps prompts nor trains on them.
+  # The prices make budgets count: LiteLLM treats a model without one as free.
+  - model_name: deepseek-everyday
+    litellm_params:
+      model: deepinfra/deepseek-ai/DeepSeek-V4.1-Flash-1214
+      api_key: os.environ/DEEPINFRA_API_KEY
+      allowed_openai_params: [reasoning_effort]   # LiteLLM does not know yet that this model takes it
+      input_cost_per_token: 0.000000098
+      cache_read_input_token_cost: 0.000000003
+      output_cost_per_token: 0.000000294
+  # The private models, through the Tinfoil proxy next to LiteLLM. Never give
+  # them a fallback, and never add a second entry with one of these names:
+  # LiteLLM would then send private prompts to another provider by itself.
+  - model_name: deepseek-private
+    litellm_params:
+      model: hosted_vllm/deepseek-v4-1-flash
+      api_base: http://tinfoil:3301/v1
+      api_key: os.environ/TINFOIL_API_KEY
+      input_cost_per_token: 0.0000006
+      cache_read_input_token_cost: 0.00000001
+      output_cost_per_token: 0.00000145
+  - model_name: kimi-private
+    litellm_params:
+      model: hosted_vllm/kimi-k3-1-pro
+      api_base: http://tinfoil:3301/v1
+      api_key: os.environ/TINFOIL_API_KEY
+      input_cost_per_token: 0.000004
+      cache_read_input_token_cost: 0.0000004
+      output_cost_per_token: 0.00002
+  # <<< opencode
   # Each entry opens every model of one provider, under its own name, for
   # example "anthropic/claude-haiku-5-5". An entry without a key file does
   # nothing: its requests fail. Delete the providers you don't use. A new one

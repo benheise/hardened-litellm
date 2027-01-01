@@ -30,3 +30,10 @@ updates:
       interval: monthly
     cooldown:
       default-days: 7
+  # The same for the Tinfoil proxy.
+  - package-ecosystem: docker
+    directory: /tinfoil
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7

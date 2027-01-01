@@ -19,7 +19,8 @@
 #      version after asking: keys, budgets and database stay.
 #   5. adds Open WebUI, the chat page: verifies its newest release, makes it a
 #      LiteLLM key with its own budget, and an administrator account
-#   6. runs the updater once, then enables its daily timer
+#   6. with --opencode: sets the stack up for OpenCode (see there)
+#   7. runs the updater once, then enables its daily timer
 #
 # Safe to run again, to update the installed scripts: it keeps the stack, the
 # secrets and the settings that are not given again.
@@ -37,6 +38,15 @@
 #                       behind it. Replaces compose.yaml with this version's,
 #                       keeping the releases, .env and data, and adds the key
 #                       filter to config.yaml. The old files are kept.
+#   --opencode          let OpenCode on your computer use the stack: adds
+#                       DeepInfra and Tinfoil to config.yaml and the allowed
+#                       hosts, asks for the provider keys that are missing, starts
+#                       the Tinfoil proxy if there is a key for it, and makes a
+#                       LiteLLM key for OpenCode with its own budget, and with
+#                       Tinfoil a second one for the private models only. For a
+#                       new or an existing stack (includes --egress). Run it
+#                       again after adding a provider key.
+#   --opencode-budget USD  what each of these keys may spend per 30 days (default 20)
 #   --webui-lan-ip ADDR also publish Open WebUI, port 3000, on this IPv4 address
 #                       of the host (default: this machine only)
 #   --webui-budget USD  what Open WebUI may spend per 30 days (default 10)
@@ -70,9 +80,10 @@ UNITS=/etc/systemd/system
 
 WEBUI_IMAGE=ghcr.io/benheise/hardened-open-webui
 EGRESS_IMAGE=ghcr.io/benheise/hardened-egress
+TINFOIL_IMAGE=ghcr.io/benheise/hardened-tinfoil-proxy
 FIRST_IMAGE=ghcr.io/berriai/litellm # what the first version of this setup ran
 DIR=/opt/stacks/litellm YES=0 TIMER=1 IMAGE=ghcr.io/benheise/hardened-litellm
-EGRESS=0 FIRST=0 WEBUI="" WEBUI_LAN_IP="" WEBUI_BUDGET=10
+EGRESS=0 FIRST=0 OPENCODE=0 OPENCODE_BUDGET="" WEBUI="" WEBUI_LAN_IP="" WEBUI_BUDGET=10
 LAN_IP="" MODE="" SOAK="" UPDATE_TIME="" NOTIFY="" PING="" SET_KEY=""
 args=("$@")
 while [ $# -gt 0 ]; do
@@ -82,6 +93,8 @@ while [ $# -gt 0 ]; do
     --lan-ip) LAN_IP=${2:?--lan-ip needs an address}; shift 2 ;;
     --webui) WEBUI=1; shift ;;
     --egress) EGRESS=1; shift ;;
+    --opencode) OPENCODE=1 EGRESS=1; shift ;;
+    --opencode-budget) OPENCODE_BUDGET=${2:?--opencode-budget needs an amount}; shift 2 ;;
     --no-webui) WEBUI=0; shift ;;
     --webui-lan-ip) WEBUI_LAN_IP=${2:?--webui-lan-ip needs an address}; shift 2 ;;
     --webui-budget) WEBUI_BUDGET=${2:?--webui-budget needs an amount}; shift 2 ;;
@@ -149,6 +162,8 @@ for a in "$LAN_IP" "$WEBUI_LAN_IP"; do
   [ "$a" != 0.0.0.0 ] || die "0.0.0.0 would open the port on every interface; give the host's LAN address"
 done
 [[ "$WEBUI_BUDGET" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "--webui-budget takes an amount in USD, such as 10"
+[ -z "$OPENCODE_BUDGET" ] || [[ "$OPENCODE_BUDGET" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "--opencode-budget takes an amount in USD, such as 20"
+[ -z "$OPENCODE_BUDGET" ] || [ "$OPENCODE" = 1 ] || die "--opencode-budget goes with --opencode"
 case "$MODE" in "" | update | notify) ;; *) die "--mode takes update or notify" ;; esac
 [ -z "$SOAK" ] || [[ "$SOAK" =~ ^(0|[1-9][0-9]{0,4})$ ]] || die "--soak-hours takes a whole number of hours"
 [ -z "$UPDATE_TIME" ] || [[ "$UPDATE_TIME" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || die "--update-time takes HH:MM (24-hour)"
@@ -191,8 +206,10 @@ if [ -n "$SET_KEY" ]; then
   docker compose -p litellm -f "$FILE" restart litellm >/dev/null 2>&1 || die "the key is stored, but LiteLLM could not be restarted."
   ok "$SET_KEY stored; LiteLLM is restarting (about a minute)"
   case "$SET_KEY" in ANTHROPIC_API_KEY | OPENAI_API_KEY | GEMINI_API_KEY) ;;
+    TINFOIL_API_KEY) note "Requests to Tinfoil go through its proxy, which --opencode starts." ;;
     *) [ ! -f "$DIR/egress-allow.txt" ] || note "Is the provider's address in $DIR/egress-allow.txt? LiteLLM can't reach it otherwise." ;;
   esac
+  [ ! -e "$SECRETS/opencode/LITELLM_KEY" ] || note "To use its models in OpenCode, run this script with --opencode, then OpenCode's setup script again."
   exit 0
 fi
 
@@ -228,15 +245,18 @@ gateway_mode() {
   warn "Docker is older than version 28: LiteLLM can't reach the internet, but it can still open connections to services on this machine."
   echo INTERNAL_GATEWAY_MODE=nat
 }
-wait_until_works() { # egress|litellm|webui
-  for _ in $(seq 120); do
+with_profile() { # NAME: the stack's profiles, and NAME
+  sed -n 's/^COMPOSE_PROFILES=//p' "$DIR/.env" 2>/dev/null | tail -1 | sed "s/[[:space:]]#.*//; s/[\"' ]//g" | tr ',' '\n' | cat - <(echo "$1") | sed '/^ *$/d' | sort -u | paste -sd, -
+}
+wait_until_works() { # egress|litellm|tinfoil|webui [TRIES]: one every 5 seconds
+  for _ in $(seq "${2:-120}"); do
     if "$UPDATER" "--$1" --status >/dev/null 2>&1; then return 0; fi
     sleep 5
   done
   return 1
 }
 SRC=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
-for f in deploy/stack.yml deploy/config.yaml deploy/egress-allow.txt scripts/verify-image.sh deploy/pi-updater/litellm-update.sh \
+for f in deploy/stack.yml deploy/config.yaml deploy/egress-allow.txt deploy/opencode/opencode.json scripts/verify-image.sh deploy/pi-updater/litellm-update.sh \
   deploy/pi-updater/litellm-update.service deploy/pi-updater/litellm-update.timer deploy/pi-updater/litellm-updater.env.example; do
   [ -f "$SRC/$f" ] || die "$SRC/$f is missing. Run this script from the complete folder."
 done
@@ -283,6 +303,14 @@ fi
 ok "$(cosign version 2>/dev/null | sed -n 's/^GitVersion:[[:space:]]*/cosign /p')"
 
 step "Checking this machine"
+OLD=$DIR/before-opencode
+if [ -s "$OLD/compose.yaml" ]; then
+  # --opencode was cut short before its checks: start from the files before it.
+  cat "$OLD/compose.yaml" >"$FILE"; cat "$OLD/config.yaml" >"$DIR/config.yaml"; cat "$OLD/egress-allow.txt" >"$DIR/egress-allow.txt"; cat "$OLD/env" >"$DIR/.env"
+  rm -rf "$OLD"
+  docker compose -p litellm -f "$FILE" up -d --force-recreate egress litellm >/dev/null 2>&1 || die "an earlier --opencode was cut short. Its changes are undone, but the stack could not be started: docker compose -p litellm -f $FILE up -d shows why."
+  note "an earlier --opencode was cut short; its changes are undone"
+fi
 NEW=1
 if [ -e "$FILE" ]; then
   NEW=0
@@ -342,6 +370,18 @@ if [ "$WEBUI" = 1 ]; then
 elif [ -n "$WEBUI_LAN_IP" ]; then warn "--webui-lan-ip is ignored: Open WebUI is not being added now."
 fi
 
+OPENCODE_KEYS="DEEPINFRA_API_KEY TINFOIL_API_KEY ANTHROPIC_API_KEY OPENAI_API_KEY"
+has_key() { [ -s "$SECRETS/litellm/$1" ]; }
+any_key() { local k; for k in $OPENCODE_KEYS; do if has_key "$k"; then return 0; fi; done; return 1; }
+if [ "$OPENCODE" = 1 ] && [ "$NEW" = 0 ]; then
+  if [ "$YES" = 0 ]; then
+    for k in $OPENCODE_KEYS; do
+      if has_key "$k"; then ok "$k is there already"; else ask_key "$k" || true; fi
+    done
+  fi
+  any_key || die "there is no provider key yet, so OpenCode would have no model. Nothing was changed. Add one with --set-key DEEPINFRA_API_KEY, or run this again without --yes."
+fi
+
 # ------------------------------------------------------------ scripts, settings
 step "Installing the updater"
 install -d -m 0755 "$LIB"
@@ -378,7 +418,7 @@ if [ "$NEW" = 1 ]; then
   ok "secrets made in $SECRETS"
   if [ "$YES" = 0 ]; then
     note "Provider keys. Use keys with a low spending limit, made for this Pi only."
-    for k in ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY; do ask_key "$k" || true; done
+    for k in DEEPINFRA_API_KEY $([ "$OPENCODE" = 0 ] || echo TINFOIL_API_KEY) ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY; do ask_key "$k" || true; done
   fi
   install -m 0644 "$SRC/deploy/config.yaml" "$DIR/config.yaml"
   install -m 0644 "$SRC/deploy/egress-allow.txt" "$DIR/egress-allow.txt"
@@ -532,14 +572,219 @@ PY
   fi
   note "downloading it (about 220 MB)"
   docker pull -q "$WEBUI_IMAGE@$digest" >/dev/null || die "could not download Open WebUI. Run this again with --webui."
+  profiles=$(with_profile webui)
   env=$(grep -vE '^(WEBUI_PENDING|WEBUI_LAN_IP|WEBUI_ORIGINS|COMPOSE_PROFILES)=' "$DIR/.env" 2>/dev/null || true)
   cat "$t" >"$FILE"
   rm -f "$t"
   # The profile is what switches it on, so it goes last.
-  { printf '%s\n' "$env"; [ -z "$WEBUI_LAN_IP" ] || echo "WEBUI_LAN_IP=$WEBUI_LAN_IP"; echo "WEBUI_ORIGINS=$origins"; echo COMPOSE_PROFILES=webui; } >"$DIR/.env"
+  { printf '%s\n' "$env"; [ -z "$WEBUI_LAN_IP" ] || echo "WEBUI_LAN_IP=$WEBUI_LAN_IP"; echo "WEBUI_ORIGINS=$origins"; echo "COMPOSE_PROFILES=$profiles"; } >"$DIR/.env"
   docker compose -p litellm -f "$FILE" up -d >/dev/null 2>&1 || die "Open WebUI could not be started: docker compose -p litellm -f $FILE up -d shows why."
   wait_until_works webui || { docker logs --tail 20 open-webui 2>&1 | sed 's/^/    /' >&2; die "Open WebUI did not start working within 10 minutes (its last log lines are above)."; }
   ok "Open WebUI works, and reaches LiteLLM with its key"
+fi
+
+# -------------------------------------------------------------------- OpenCode
+if [ "$OPENCODE" = 1 ] && ! any_key; then
+  warn "no provider key was given, so OpenCode is not set up. Run this again with --opencode when you have one."
+  OPENCODE=0
+fi
+if [ "$OPENCODE" = 1 ]; then
+  step "Setting up the stack for OpenCode"
+  # Reads a config.yaml: which of the three models are in it, and which of
+  # OpenCode's models it can serve. Refuses one that could send a private
+  # prompt to another provider.
+  check_config='
+import fnmatch, json, os, sys, yaml
+config = yaml.safe_load(sys.stdin)
+private = ("deepseek-private", "kimi-private")
+entries = config.get("model_list") or []
+names = [str(e["model_name"]) for e in entries]
+for e in entries:
+    if e["model_name"] in private:
+        params = e["litellm_params"]
+        if not str(params.get("api_base", "")).startswith("http://tinfoil:3301"):
+            sys.exit(e["model_name"] + " does not go to the Tinfoil proxy (api_base http://tinfoil:3301/v1)")
+        if params.get("fallbacks"):
+            sys.exit(e["model_name"] + " has a fallback")
+for n in ("deepseek-everyday", *private):
+    if names.count(n) > 1:
+        sys.exit(n + " is in it more than once")
+for section in ("litellm_settings", "router_settings"):
+    settings = config.get(section) or {}
+    if settings.get("default_fallbacks"):
+        sys.exit("default_fallbacks would send private prompts to another provider when Tinfoil is down")
+    for kind in ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks"):
+        for rule in settings.get(kind) or []:
+            if any(fnmatch.fnmatch(p, str(name)) for name in rule for p in private):
+                sys.exit(kind + " would send private prompts to another provider")
+    if any(p in (settings.get("model_group_alias") or {}) for p in private):
+        sys.exit("model_group_alias gives a private model another target")
+wanted = {p: list(v["models"]) for p, v in json.loads(os.environ["TEMPLATE"])["provider"].items()}
+print(json.dumps({"present": [n for n in ("deepseek-everyday", *private) if n in names],
+    "usable": {p: [m for m in models if any(m == n or ("*" in n and "/" in n and fnmatch.fnmatch(m, n)) for n in names)] for p, models in wanted.items()}}))
+'
+  read_config() { docker exec -i -e TEMPLATE="$(jq -c . "$SRC/deploy/opencode/opencode.json")" litellm python -c "$check_config" <"$1" 2>"$t/why"; }
+
+  # Everything is prepared in copies, and checked, before the stack changes.
+  t=$(mktemp -d)
+  cp "$FILE" "$t/compose.yaml"; cp "$DIR/config.yaml" "$DIR/egress-allow.txt" "$t/"
+  cp "$DIR/.env" "$t/env" 2>/dev/null || : >"$t/env"
+  cp "$t/env" "$t/env.old"
+  if ! grep -q '^  tinfoil:' "$t/compose.yaml"; then
+    block=$(sed -n '/^  tinfoil:/,/^  db:/p' "$SRC/deploy/stack.yml" | sed '$d')
+    BLOCK="$block" awk '/^  db:/ && !done { print ENVIRON["BLOCK"] "\n"; done = 1 } { print }' "$FILE" >"$t/compose.yaml"
+  fi
+  # LiteLLM has to reach the Tinfoil proxy directly, not through egress.
+  grep -Eq '^ *NO_PROXY:.*tinfoil' "$t/compose.yaml" ||
+    sed -i -E 's/^( *NO_PROXY: *)"([^"]*)"/\1"\2,tinfoil"/; t; s/^( *NO_PROXY: *)([^"#]*[^"# ])/\1\2,tinfoil/' "$t/compose.yaml"
+  { grep -q '^  tinfoil:' "$t/compose.yaml" && grep -Eq '^ *NO_PROXY:.*,tinfoil' "$t/compose.yaml"; } || die "$FILE has an unusual layout, so the Tinfoil proxy could not be added. Nothing was changed."
+
+  found=$(read_config "$t/config.yaml") || die "$DIR/config.yaml can't be used for this: $(tail -1 "$t/why"). Nothing was changed."
+  if [ "$(jq '.present | length' <<<"$found")" = 0 ] && ! grep -q '>>> opencode' "$t/config.yaml"; then
+    block=$(sed -n '/^  # >>> opencode/,/^  # <<< opencode/p' "$SRC/deploy/config.yaml" | sed 's/^  //')
+    # As far to the right as the list's first item.
+    indent=$(awk '/^model_list:/ { on = 1; next } on && /^ *- / { sub(/-.*/, ""); print; exit } on && /^[^ #]/ { exit }' "$t/config.yaml")
+    BLOCK=$(sed "s/^/$indent/" <<<"$block") awk '{ print } /^model_list: *(#.*)?$/ && !done { print ENVIRON["BLOCK"]; done = 1 }' "$DIR/config.yaml" >"$t/config.yaml"
+    found=$(read_config "$t/config.yaml") && [ "$(jq '.present | length' <<<"$found")" = 3 ] ||
+      die "DeepInfra and Tinfoil could not be added to the model_list in $DIR/config.yaml. Nothing was changed. Copy them from $SRC/deploy/config.yaml and run this again."
+  fi
+  [ -z "$(tail -c1 "$t/egress-allow.txt")" ] || echo >>"$t/egress-allow.txt"
+  for h in api.deepinfra.com '*.tinfoil.sh'; do
+    grep -qxF "$h" <<<"$(sed 's/#.*//' "$t/egress-allow.txt" | tr -d ' \t')" || echo "$h" >>"$t/egress-allow.txt"
+  done
+
+  tinfoil=0
+  if has_key TINFOIL_API_KEY; then
+    if grep -Eq "^ *image: $TINFOIL_IMAGE@sha256:[0-9a-f]{64} *\$" "$t/compose.yaml"; then tinfoil=1
+    elif [ -z "$(timeout 60 git ls-remote --tags --refs "$REPO_URL" 'tinfoil-v*')" ]; then
+      warn "no release of the Tinfoil proxy is published yet, so the private models are left out. Run this again later: $REPO_URL/actions"
+    else
+      newest "$TINFOIL_IMAGE" tinfoil-
+      docker pull -q "$TINFOIL_IMAGE@$digest" >/dev/null || die "could not download the Tinfoil proxy. Nothing was changed."
+      sed -i -E "s#^( *image: $TINFOIL_IMAGE)@.*#\1@$digest#" "$t/compose.yaml"
+      tinfoil=1
+    fi
+  fi
+  if [ "$tinfoil" = 1 ]; then
+    profiles=$(with_profile tinfoil)
+    { grep -v '^COMPOSE_PROFILES=' "$t/env.old" || true; echo "COMPOSE_PROFILES=$profiles"; } >"$t/env"
+  fi
+  docker compose -p litellm --project-directory "$DIR" --env-file "$t/env" -f "$t/compose.yaml" config -q 2>"$t/why" ||
+    die "$FILE has an unusual layout, so the Tinfoil proxy could not be added ($(tail -1 "$t/why")). Nothing was changed."
+
+  # The files as they were. If this run is cut short, the next one puts them back.
+  install -d -m 0700 "$OLD"
+  cp -p "$DIR/config.yaml" "$DIR/egress-allow.txt" "$OLD/"; cp "$t/env.old" "$OLD/env"
+  cp -p "$FILE" "$OLD/compose.yaml.new"; sync; mv "$OLD/compose.yaml.new" "$OLD/compose.yaml"
+  put_back() {
+    trap '' INT TERM HUP
+    for c in litellm-egress litellm; do docker logs --tail 10 "$c" 2>&1 | sed "s/^/    $c: /" >&2 || true; done
+    { cat "$OLD/compose.yaml" >"$FILE" && cat "$OLD/config.yaml" >"$DIR/config.yaml" && cat "$OLD/egress-allow.txt" >"$DIR/egress-allow.txt" && cat "$OLD/env" >"$DIR/.env"; } ||
+      die "$1 AND the old files could not be put back. They are in $OLD."
+    # A Tinfoil proxy that the old settings don't have.
+    grep -q '^COMPOSE_PROFILES=.*tinfoil' "$DIR/.env" || docker rm -f litellm-tinfoil >/dev/null 2>&1 || true
+    { docker compose -p litellm -f "$FILE" up -d --force-recreate egress litellm && docker compose -p litellm -f "$FILE" up -d; } >/dev/null 2>&1 && wait_until_works litellm 60 ||
+      die "$1 The old settings are back, but LiteLLM does not work with them either: docker logs litellm shows why."
+    rm -rf "$OLD"
+    die "$1 The old settings are back, and work. The provider keys are kept."
+  }
+  trap 'put_back "stopped before it was finished."' INT TERM HUP
+  { cat "$t/compose.yaml" >"$FILE" && cat "$t/config.yaml" >"$DIR/config.yaml" && cat "$t/egress-allow.txt" >"$DIR/egress-allow.txt" && cat "$t/env" >"$DIR/.env"; } || put_back "the new settings could not be written."
+  note "restarting LiteLLM (about a minute)"
+  # Recreated, because neither notices a changed file, and LiteLLM reads its keys at the start.
+  { docker compose -p litellm -f "$FILE" up -d --force-recreate egress litellm && docker compose -p litellm -f "$FILE" up -d; } >/dev/null 2>&1 || put_back "the stack could not be started with the new settings."
+  { wait_until_works litellm && wait_until_works egress; } || put_back "LiteLLM did not work with the new settings."
+  trap - INT TERM HUP
+  rm -rf "$t" "$OLD"
+  ok "LiteLLM works with the new settings"
+
+  # What OpenCode gets: the models in config.yaml whose provider has a key here.
+  models='[]' private='[]'
+  while read -r k p; do
+    has_key "$k" || continue
+    [ "$k" != TINFOIL_API_KEY ] || [ "$tinfoil" = 1 ] || continue
+    some=$(jq -c --arg p "$p" '.usable[$p]' <<<"$found")
+    [ "$some" != '[]' ] || { warn "$k is there, but $DIR/config.yaml has no entry for OpenCode's models of this provider. Compare $SRC/deploy/config.yaml."; continue; }
+    models=$(jq -c --argjson some "$some" '. + $some' <<<"$models")
+    [ "$p" != pi-private ] || private=$some
+  done <<'LIST'
+DEEPINFRA_API_KEY pi-everyday
+TINFOIL_API_KEY pi-private
+ANTHROPIC_API_KEY pi-anthropic
+OPENAI_API_KEY pi-openai
+LIST
+  [ "$models" != '[]' ] || die "none of the providers with a key can be used yet (see above). Run this again with --opencode after fixing that."
+  install -d -m 0700 "$SECRETS/opencode"
+  make_key() { # NAME FILE MODELS
+    local key
+    # Made inside LiteLLM's container, so that no key is on a command line. The
+    # present key comes in on stdin; it is kept if LiteLLM still knows it.
+    key=$({ cat "$2" 2>/dev/null || true; } | docker exec -i -e NAME="$1" -e MODELS="$3" -e BUDGET="$OPENCODE_BUDGET" litellm python -c '
+import json, os, sys, urllib.error, urllib.request
+master = open("/run/secrets/litellm/LITELLM_MASTER_KEY").read().strip()
+def post(path, body):
+    return json.load(urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:4000" + path, json.dumps(body).encode(),
+        {"Authorization": "Bearer " + master, "Content-Type": "application/json"}), timeout=30))
+key, name, budget = sys.stdin.read().strip(), os.environ["NAME"], os.environ["BUDGET"]
+# Only what OpenCode uses: not files, batches or the pass-through to a provider.
+settings = {"models": json.loads(os.environ["MODELS"]), "metadata": {"disable_fallbacks": True},
+    "allowed_routes": ["/models", "/v1/models", "/v1/chat/completions", "/v1/messages", "/v1/messages/count_tokens", "/v1/responses"]}
+if budget:
+    settings.update(max_budget=float(budget), budget_duration="30d")
+if key:
+    try:
+        post("/key/update", {"key": key, **settings})
+        print(key)
+        sys.exit()
+    except urllib.error.HTTPError as e:
+        if e.code not in (400, 404):
+            raise
+try:
+    post("/key/delete", {"key_aliases": [name]})
+except urllib.error.HTTPError:
+    pass  # there is none
+print(post("/key/generate", {"key_alias": name, "max_budget": 20, "budget_duration": "30d", **settings})["key"])
+') && printf '%s' "$key" | put_secret "$2" 0 || die "LiteLLM did not make a key for OpenCode. Run this again with --opencode."
+    ok "key in $2, for: $(jq -r 'join(", ")' <<<"$3")"
+  }
+  make_key opencode "$SECRETS/opencode/LITELLM_KEY" "$models"
+  [ "$private" = '[]' ] || make_key opencode-private "$SECRETS/opencode/LITELLM_KEY_PRIVATE" "$private"
+
+  if [ "$tinfoil" = 1 ]; then
+    if wait_until_works tinfoil 24; then ok "the Tinfoil proxy works: connected to an enclave that it has verified"
+    else
+      warn "the Tinfoil proxy has no verified connection, so the private models fail for now. Its last log lines:"
+      docker logs --tail 5 litellm-tinfoil 2>&1 | sed 's/^/         /' >&2
+    fi
+  fi
+  note "asking each provider for one short answer (costs less than a cent)"
+  # The same kind of request that OpenCode makes.
+  docker exec -i -e MODELS="$models" litellm python -c '
+import json, os, sys, urllib.error, urllib.request
+key, models = sys.stdin.read().strip(), json.loads(os.environ["MODELS"])
+ask = [{"role": "user", "content": "Say OK."}]
+for name, model, path, body in (
+    ("DeepInfra", "deepseek-everyday", "/v1/chat/completions", {"messages": ask, "max_tokens": 64}),
+    ("Tinfoil", "deepseek-private", "/v1/chat/completions", {"messages": ask, "max_tokens": 64}),
+    ("Anthropic", "anthropic/claude-haiku-5-5", "/v1/messages", {"messages": ask, "max_tokens": 64}),
+    ("OpenAI", "openai/gpt-6.2-sol", "/v1/responses", {"input": "Say OK.", "max_output_tokens": 64}),
+):
+    if model not in models:
+        continue
+    try:
+        urllib.request.urlopen(urllib.request.Request("http://127.0.0.1:4000" + path, json.dumps({"model": model, **body}).encode(),
+            {"Authorization": "Bearer " + key, "Content-Type": "application/json", "anthropic-version": "2023-06-01"}), timeout=120).read()
+        print("    ok   " + name + " answers (" + model + ")")
+    except urllib.error.HTTPError as e:
+        text = e.read().decode(errors="replace")
+        try:
+            text = json.loads(text)["error"]["message"]
+        except (ValueError, KeyError, TypeError):
+            pass
+        print("    !    " + name + " does not answer (" + model + "): " + str(e.code) + " " + " ".join(str(text).split())[:300])
+    except OSError as e:
+        print("    !    " + name + " does not answer (" + model + "): " + str(e))
+' <"$SECRETS/opencode/LITELLM_KEY" || warn "the providers could not be tried"
 fi
 
 # ------------------------------------------------------------------- first run
@@ -592,6 +837,15 @@ if grep -q '^COMPOSE_PROFILES=.*webui' "$DIR/.env" 2>/dev/null; then
   echo "  Chat page:    $(sed -n 's/^WEBUI_ORIGINS=//p' "$DIR/.env" | sed 's/;/  /g')"
   echo "                user \"admin@localhost\", first password:"
   echo "                sudo cat $SECRETS/webui/WEBUI_ADMIN_PASSWORD   (change it after signing in)"
+fi
+if [ -e "$SECRETS/opencode/LITELLM_KEY" ]; then
+  echo "  OpenCode:     on your computer, run deploy/opencode/setup.sh (Windows: setup.ps1)"
+  echo "                from this repository. It asks for this key:"
+  echo "                sudo cat $SECRETS/opencode/LITELLM_KEY"
+  if [ -e "$SECRETS/opencode/LITELLM_KEY_PRIVATE" ]; then
+    echo "                or this one, with which it can use the private models only:"
+    echo "                sudo cat $SECRETS/opencode/LITELLM_KEY_PRIVATE"
+  fi
 fi
 if [ -f "$DIR/egress-allow.txt" ]; then
   echo "  Way out:      only to the hosts in $DIR/egress-allow.txt"

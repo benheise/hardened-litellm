@@ -49,7 +49,7 @@ services:
       STORE_MODEL_IN_DB: "False"          # models come from config.yaml only, not from the admin UI
       HTTPS_PROXY: http://egress:3128
       HTTP_PROXY: http://egress:3128      # for a model server at home
-      NO_PROXY: localhost,127.0.0.1
+      NO_PROXY: localhost,127.0.0.1,tinfoil
       NO_DOCS: "True"                     # no public API browser
       NO_REDOC: "True"
       NO_OPENAPI: "True"
@@ -125,6 +125,47 @@ services:
       retries: 3
       start_period: 30s
       start_interval: 1s
+    logging: *logging
+
+  tinfoil:
+    # Off unless .env has COMPOSE_PROFILES=tinfoil (install.sh --opencode writes it).
+    profiles: [tinfoil]
+    # Tinfoil's local proxy, built by this repository from source
+    # (tinfoil/Dockerfile). It checks that Tinfoil's server is secure hardware
+    # that runs a release which Tinfoil has published in a public log, and
+    # encrypts to that server only. So egress can't read a prompt, and Tinfoil
+    # could only with a release that everyone can see.
+    # LiteLLM sends the API key with each request; nothing is stored here.
+    # install.sh and the updater set the digest.
+    image: ghcr.io/benheise/hardened-tinfoil-proxy@REPLACE_WITH_DIGEST
+    container_name: litellm-tinfoil
+    restart: unless-stopped
+    command: ["--bind", "0.0.0.0", "--allowed-host", "tinfoil"]
+    user: "65532:65532"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: 256m
+    memswap_limit: 256m
+    cpus: 1
+    environment:
+      HTTPS_PROXY: http://egress:3128     # its only way out, to the same hosts as LiteLLM
+    # No published port: only LiteLLM can use it.
+    networks:
+      - litellm-egress
+    depends_on:
+      egress:
+        condition: service_healthy
+    healthcheck:
+      # Healthy only with a verified connection to Tinfoil.
+      test: ["CMD", "/healthcheck"]
+      interval: 60s
+      timeout: 6s
+      retries: 3
+      start_period: 2m
+      start_interval: 2s
     logging: *logging
 
   db:

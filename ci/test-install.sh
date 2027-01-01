@@ -6,6 +6,8 @@
 #   ci/test-install.sh new    a new stack with Open WebUI
 #   ci/test-install.sh move   the first version of this setup, a move that has to
 #                             fail and go back, then one that works
+#   ci/test-install.sh opencode  a stack without OpenCode's settings gets them,
+#                             with keys that the providers refuse
 set -euo pipefail
 cd "$(dirname "$0")/.."
 [[ "${CI:-}" == true ]] || { echo "this changes the machine; it runs in CI only" >&2; exit 2; }
@@ -68,7 +70,76 @@ case "${1:-}" in
     install
     ok "the first version moves to this one, with Open WebUI, and the installer can run again"
     ;;
-  *) echo "usage: test-install.sh new|move" >&2; exit 2 ;;
+  opencode)
+    install
+    # As a stack from before: without the Tinfoil proxy and the new models.
+    sudo sed -i '/^  tinfoil:/,/^  db:/{/^  db:/!d}; s/,tinfoil$//' $S/compose.yaml
+    sudo sed -i '/# >>> opencode/,/# <<< opencode/d' $S/config.yaml
+    sudo sed -i '/deepinfra/d; /tinfoil/d' $S/egress-allow.txt
+    ! sudo grep -iE 'tinfoil|deepinfra' $S/compose.yaml $S/config.yaml $S/egress-allow.txt || fail "the old stack is not old"
+    sudo docker compose -p litellm -f $S/compose.yaml up -d --force-recreate egress litellm
+    ! install --opencode || fail "OpenCode was set up without a provider key"
+    for k in DEEPINFRA TINFOIL ANTHROPIC; do echo not-a-key | sudo bash deploy/pi-updater/install.sh --set-key ${k}_API_KEY; done
+
+    files() { sudo sha256sum $S/compose.yaml $S/config.yaml $S/egress-allow.txt; }
+    before=$(files)
+    sudo cp -p $S/config.yaml /tmp/config.yaml.ours
+    printf 'router_settings:\n  fallbacks: [{"*": ["anthropic/claude-haiku-5-5"]}]\n' | sudo tee -a $S/config.yaml >/dev/null
+    ! install --opencode || fail "a fallback for private models was accepted"
+    sudo cp -p /tmp/config.yaml.ours $S/config.yaml
+    [[ "$(files)" == "$before" ]] || fail "a refused run changed the stack"
+    ok "a fallback that would send private prompts elsewhere is refused"
+
+    install --opencode & run=$!
+    for (( i = 0; i < 900; i++ )); do
+      if sudo test -e $S/before-opencode/compose.yaml; then break; fi
+      kill -0 $run 2>/dev/null || break
+      sleep 0.2
+    done
+    sudo test -e $S/before-opencode/compose.yaml || fail "the run to stop ended too early"
+    sleep 3
+    sudo pkill -TERM -o -f '^bash deploy/pi-updater/install.sh --yes --opencode'
+    ! wait $run || fail "a stopped run reported success"
+    [[ "$(files)" == "$before" ]] || fail "a stopped run did not put the old files back"
+    sudo test ! -e $S/before-opencode || fail "before-opencode is left after going back"
+    [[ "$(api "$(master)" /v1/models -o /dev/null -w '%{http_code}')" == 200 ]] || fail "LiteLLM does not work after going back"
+    ok "a run that is stopped halfway puts the old settings back"
+
+    out=$(install --opencode 2>&1) || { echo "$out"; fail "--opencode failed"; }
+    echo "$out"
+    for p in DeepInfra Anthropic; do
+      grep -Eq "$p does not answer .*: 401" <<<"$out" || fail "the request did not reach $p, which has to refuse the key"
+    done
+    key=$(sudo cat $S/secrets/opencode/LITELLM_KEY)
+    want='["anthropic/claude-haiku-5-5","anthropic/claude-opus-5-6","anthropic/claude-sonnet-5-6","deepseek-everyday"'
+    if sudo docker inspect litellm-tinfoil >/dev/null 2>&1; then
+      want+=',"deepseek-private","kimi-private"'
+      grep -Eq "Tinfoil does not answer .*: 401" <<<"$out" || fail "the request did not reach Tinfoil, which has to refuse the key"
+      sudo litellm-update.sh --tinfoil --status || fail "the Tinfoil proxy does not work"
+      got=$(api "$(sudo cat $S/secrets/opencode/LITELLM_KEY_PRIVATE)" /v1/models | jq -c '[.data[].id] | sort')
+      [[ "$got" == '["deepseek-private","kimi-private"]' ]] || fail "the private key gives $got"
+    else
+      grep -q "no release of the Tinfoil proxy" <<<"$out" || fail "the Tinfoil proxy does not run"
+      echo "SKIP  the Tinfoil proxy and the private key: no image is published yet"
+    fi
+    got=$(api "$key" /v1/models | jq -c '[.data[].id] | sort')
+    [[ "$got" == "$want]" ]] || fail "OpenCode's key gives $got"
+    ok "OpenCode's key gives the models of the providers with a key"
+    [[ "$(api "$key" /key/list -o /dev/null -w '%{http_code}')" != 200 ]] || fail "OpenCode's key can manage keys"
+    api "$(master)" /key/update -d "{\"key\": \"$key\", \"max_budget\": 7}" >/dev/null
+    sudo rm $S/secrets/litellm/ANTHROPIC_API_KEY
+    install --opencode
+    [[ "$(sudo cat $S/secrets/opencode/LITELLM_KEY)" == "$key" ]] || fail "a second run made another key"
+    [[ "$(api "$(master)" "/key/info?key=$key" | jq -r .info.max_budget)" == 7* ]] || fail "a second run changed the budget"
+    ! grep -q anthropic <<<"$(api "$key" /v1/models)" || fail "a second run kept a provider without a key"
+    [[ "$(sudo grep -c 'model_name: deepseek-everyday' $S/config.yaml) $(sudo grep -c '^  tinfoil:' $S/compose.yaml) $(sudo grep -c api.deepinfra.com $S/egress-allow.txt)" == "1 1 1" ]] || fail "a second run added things twice"
+    ok "a second run keeps the key and its budget, and updates its models"
+    echo "$key" | bash deploy/opencode/setup.sh
+    [[ "$(jq -r .model ~/.config/opencode/opencode.json)" == pi-everyday/deepseek-everyday ]] || fail "OpenCode's setup script did not write its settings"
+    healthy
+    ok "an existing stack is set up for OpenCode"
+    ;;
+  *) echo "usage: test-install.sh new|move|opencode" >&2; exit 2 ;;
 esac
 code=$(curl -sS -m 20 -o /dev/null -w '%{http_code}' http://127.0.0.1:3000/)
 [[ "$code" == 200 ]] || fail "the chat page answers $code"

@@ -6,7 +6,7 @@ name: build
 on:
   push:
     branches: ["**"]
-    paths-ignore: ["**.md", "webui/**", "ci/*webui*", ".github/workflows/webui.yml", "ci/*egress*", ".github/workflows/egress.yml"]
+    paths-ignore: ["**.md", "webui/**", "ci/*webui*", ".github/workflows/webui.yml", "ci/*egress*", ".github/workflows/egress.yml", "tinfoil/**", "ci/*tinfoil*", ".github/workflows/tinfoil.yml"]
   schedule:
     - cron: "17 9 * * *"
   workflow_dispatch:
@@ -36,7 +36,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: shellcheck -S warning ci/*.sh scripts/*.sh deploy/pi-updater/*.sh
+      - run: shellcheck -S warning ci/*.sh scripts/*.sh deploy/pi-updater/*.sh deploy/opencode/*.sh
       - run: ci/test-updater.sh
 
   plan:

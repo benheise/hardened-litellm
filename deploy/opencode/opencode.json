@@ -1,0 +1,115 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "share": "disabled",
+  "model": "pi-everyday/deepseek-everyday",
+  "enabled_providers": ["pi-everyday", "pi-private", "pi-anthropic", "pi-openai"],
+  "provider": {
+    "pi-everyday": {
+      "name": "Pi: everyday (DeepInfra)",
+      "npm": "@ai-sdk/openai-compatible",
+      "options": {
+        "baseURL": "BASE_URL/v1",
+        "apiKey": "{file:./litellm-key}"
+      },
+      "models": {
+        "deepseek-everyday": {
+          "name": "DeepSeek V4.1 Flash",
+          "tool_call": true,
+          "reasoning": true,
+          "interleaved": { "field": "reasoning_content" },
+          "modalities": { "input": ["text", "image"], "output": ["text"] },
+          "limit": { "context": 1048576, "output": 65536 },
+          "cost": { "input": 0.098, "output": 0.294, "cache_read": 0.003 }
+        }
+      }
+    },
+    "pi-private": {
+      "name": "Pi: private (Tinfoil)",
+      "npm": "@ai-sdk/openai-compatible",
+      "options": {
+        "baseURL": "BASE_URL/v1",
+        "apiKey": "{file:./litellm-key}"
+      },
+      "models": {
+        "deepseek-private": {
+          "name": "DeepSeek V4.1 Flash (private)",
+          "tool_call": true,
+          "reasoning": true,
+          "interleaved": { "field": "reasoning_content" },
+          "modalities": { "input": ["text", "image"], "output": ["text"] },
+          "limit": { "context": 1048576, "output": 65536 },
+          "cost": { "input": 0.6, "output": 1.45, "cache_read": 0.01 }
+        },
+        "kimi-private": {
+          "name": "Kimi K3.1 Pro (private)",
+          "tool_call": true,
+          "reasoning": true,
+          "interleaved": { "field": "reasoning_content" },
+          "modalities": { "input": ["text", "image"], "output": ["text"] },
+          "limit": { "context": 1048576, "output": 131072 },
+          "cost": { "input": 4, "output": 20, "cache_read": 0.4 }
+        }
+      }
+    },
+    "pi-anthropic": {
+      "name": "Pi: Anthropic",
+      "npm": "@ai-sdk/anthropic",
+      "options": {
+        "baseURL": "BASE_URL/v1",
+        "apiKey": "{file:./litellm-key}"
+      },
+      "models": {
+        "anthropic/claude-opus-5-6": {
+          "name": "Claude Opus 5.6",
+          "tool_call": true,
+          "reasoning": true,
+          "modalities": { "input": ["text", "image", "pdf"], "output": ["text"] },
+          "limit": { "context": 1000000, "output": 128000 },
+          "cost": { "input": 4, "output": 20, "cache_read": 0.2 }
+        },
+        "anthropic/claude-sonnet-5-6": {
+          "name": "Claude Sonnet 5.6",
+          "tool_call": true,
+          "reasoning": true,
+          "modalities": { "input": ["text", "image", "pdf"], "output": ["text"] },
+          "limit": { "context": 1000000, "output": 128000 },
+          "cost": { "input": 2, "output": 10, "cache_read": 0.1 }
+        },
+        "anthropic/claude-haiku-5-5": {
+          "name": "Claude Haiku 5.5",
+          "tool_call": true,
+          "reasoning": true,
+          "modalities": { "input": ["text", "image", "pdf"], "output": ["text"] },
+          "limit": { "context": 1000000, "output": 128000 },
+          "cost": { "input": 0.1, "output": 0.5 }
+        }
+      }
+    },
+    "pi-openai": {
+      "name": "Pi: OpenAI",
+      "npm": "@ai-sdk/openai",
+      "options": {
+        "baseURL": "BASE_URL/v1",
+        "apiKey": "{file:./litellm-key}"
+      },
+      "models": {
+        "openai/gpt-6.3-astra": {
+          "name": "GPT-6.3 Astra",
+          "tool_call": true,
+          "reasoning": true,
+          "modalities": { "input": ["text", "image"], "output": ["text"] },
+          "limit": { "context": 1050000, "output": 128000 },
+          "cost": { "input": 8, "output": 40, "cache_read": 0.4 }
+        },
+        "openai/gpt-6.2-sol": {
+          "name": "GPT-6.2 Sol",
+          "tool_call": true,
+          "reasoning": true,
+          "modalities": { "input": ["text", "image"], "output": ["text"] },
+          "limit": { "context": 1050000, "output": 128000 },
+          "cost": { "input": 2, "output": 10, "cache_read": 0.1 }
+        }
+      }
+    }
+  }
+}

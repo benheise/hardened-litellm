@@ -12,13 +12,14 @@ trap 'rm -rf "$top"' EXIT
 d() { printf 'sha256:'; printf "$1%.0s" {1..64}; }
 A=$(d a) B=$(d b) C=$(d c) P=$(d d) Q=$(d e)
 img=ghcr.io/benheise/hardened-litellm web=ghcr.io/benheise/hardened-open-webui
-out_=ghcr.io/benheise/hardened-egress
-W=$(d 1) X=$(d 2) Y=$(d 3) Z=$(d 4)
+out_=ghcr.io/benheise/hardened-egress tin=ghcr.io/benheise/hardened-tinfoil-proxy
+W=$(d 1) X=$(d 2) Y=$(d 3) Z=$(d 4) U=$(d 5) V=$(d 6)
 
 mkdir "$top/bin"
 # State in $T: tags, running, running-db, bad (digests that never work),
 # down (nothing works), nopull, noup, nodump, norestore, pgtag, db, calls;
-# with webui also: running-web, web-data; with egress: running-egress.
+# with webui also: running-web, web-data; with egress: running-egress;
+# with tinfoil: running-tinfoil.
 cat > "$top/bin/docker" <<'STUB'
 #!/usr/bin/env bash
 echo "$*" >> "$T/calls"
@@ -28,8 +29,10 @@ case "$*" in
   "buildx imagetools inspect postgres"*Image*) echo "{\"linux/arm64\":{\"config\":{\"Env\":[\"PG_MAJOR=$(grep -qF "$(cut -d@ -f2 <<<"$4" | cut -d' ' -f1)" "$T/pg18" 2>/dev/null && echo 18 || echo 17)\"]}}}" ;;
   "inspect litellm-db"*) cat "$T/running-db" ;;
   "inspect open-webui"*) cat "$T/running-web" ;;
-  compose*"config --services") echo litellm; echo db; [[ ! -e "$T/running-web" ]] || echo open-webui; [[ ! -e "$T/running-egress" ]] || echo egress ;;
+  compose*"config --services") echo litellm; echo db; [[ ! -e "$T/running-web" ]] || echo open-webui; [[ ! -e "$T/running-egress" ]] || echo egress; [[ ! -e "$T/running-tinfoil" ]] || echo tinfoil ;;
   "inspect litellm-egress"*) cat "$T/running-egress" ;;
+  "inspect litellm-tinfoil"*) cat "$T/running-tinfoil" ;;
+  "exec litellm python -c"*'"tinfoil", 3301'*) [[ ! -e "$T/down" ]] && ! grep -qF "$(cut -d@ -f2 "$T/running-tinfoil")" "$T/bad" ;;
   "exec litellm python -c"*egress:3128*|"exec litellm python -c"*'"egress", 3128'*) [[ ! -e "$T/down" ]] && ! grep -qF "$(cut -d@ -f2 "$T/running-egress")" "$T/bad" ;;
   "exec open-webui python -c"*) [[ ! -e "$T/down" ]] && ! grep -qF "$(cut -d@ -f2 "$T/running-web")" "$T/bad" ;;
   "exec open-webui python /app/data.py backup") cat "$T/web-data" ;;
@@ -60,6 +63,7 @@ case "$*" in
       echo "$web" > "$T/running-web"
     fi
     [[ ! -e "$T/running-egress" ]] || sed -n 's/^ *image: \(.*hardened-egress@.*\)/\1/p' "$T/compose.yaml" > "$T/running-egress"
+    [[ ! -e "$T/running-tinfoil" ]] || sed -n 's/^ *image: \(.*hardened-tinfoil-proxy@.*\)/\1/p' "$T/compose.yaml" > "$T/running-tinfoil"
     [[ ! -e "$T/kill" ]] || { rm "$T/kill"; kill -9 "$PPID"; } ;;
   *) echo "stub docker: unexpected: $*" >&2; exit 99 ;;
 esac
@@ -243,6 +247,24 @@ start "egress: killed after the switch, next run finishes"; with_egress; touch "
 egress_is "$Z" "and the proxy is updated"
 start "egress: status, dry run and backup"; with_egress; run --status; expect 0 "$A" "refuses hosts that aren't listed"
 run --dry-run; expect 0 "$A" "verified update available: the egress proxy v3.0.0-h1 -> v3.0.0-h2"
+run --backup; expect 0 "$A" "data saved to"
+
+with_tinfoil() { # also runs the Tinfoil proxy v0.4.0-h1, and v0.4.1-h2 is published
+  printf '  tinfoil:\n    image: %s@%s\n' "$tin" "$U" >> "$T/compose.yaml"
+  echo "$tin@$U" > "$T/running-tinfoil"
+  printf 'tinfoil-v0.4.0-h1\ntinfoil-v0.4.1-h2\n' >> "$T/tags"
+  printf 'v0.4.0-h1 %s\nv0.4.1-h2 %s\n' "$U" "$V" >> "$T/versions"
+  echo 200 > "$T/age-v0.4.0-h1"; echo 100 > "$T/age-v0.4.1-h2"
+}
+tinfoil_is() { claim "$2" test "$(cut -d@ -f2 "$T/running-tinfoil") $(sed -n 's/^    image: .*tinfoil-proxy@//p' "$T/compose.yaml")" = "$1 $1"; }
+start "tinfoil: one run updates all"; with_egress; with_tinfoil; run; expect 0 "$B" "updated the Tinfoil proxy to v0.4.1-h2 (was v0.4.0-h1)"
+tinfoil_is "$V" "the Tinfoil proxy runs the new release"; egress_is "$Z" "and so does egress"
+run --tinfoil --rollback --yes; expect 0 "$B" "went back to the Tinfoil proxy v0.4.0-h1"
+tinfoil_is "$U" "only the Tinfoil proxy went back"
+start "tinfoil: a failed release is rolled back, and LiteLLM is updated"; with_tinfoil; echo "$V" > "$T/bad"; run; expect 1 "$B" "the Tinfoil proxy v0.4.1-h2 did not work"
+tinfoil_is "$U" "the Tinfoil proxy is back"
+start "tinfoil: status says when it has no verified connection"; with_tinfoil; echo "$U" > "$T/bad"; run --tinfoil --status; expect 1 "$A" "it does NOT work"
+start "tinfoil: status and backup"; with_tinfoil; run --status; expect 0 "$A" "connected to a Tinfoil enclave"
 run --backup; expect 0 "$A" "data saved to"
 
 if (( failed )); then echo "test-updater.sh: $failed failed"; exit 1; fi
