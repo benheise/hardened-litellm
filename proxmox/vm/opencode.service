@@ -1,0 +1,48 @@
+[Unit]
+Description=OpenCode server
+Documentation=https://opencode.ai/docs/web/
+Wants=network-online.target
+After=network-online.target nftables.service
+# Without its firewall, OpenCode could reach the home network.
+Requires=nftables.service
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+User=opencode
+Group=opencode
+WorkingDirectory=/home/opencode/lab
+Environment=HOME=/home/opencode LANG=C.UTF-8 PATH=/usr/local/bin:/usr/bin:/bin
+# A repository's own settings could loosen the rules in /etc/opencode.
+Environment=OPENCODE_DISABLE_PROJECT_CONFIG=1
+# The address, port and password are in ~/.config/opencode/service.json.
+ExecStart=/usr/local/bin/opencode serve --service
+Restart=always
+RestartSec=3
+KillMode=control-group
+
+# OpenCode runs commands as this user. These keep them from becoming root.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ReadWritePaths=/home/opencode
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
+MemoryMax=80%
+TasksMax=2000
+
+[Install]
+WantedBy=multi-user.target

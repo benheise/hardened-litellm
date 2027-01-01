@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Show a one-time link and QR code that connect a phone, tablet or browser.
+#   sudo opencode-pair [URL]    URL: where the device reaches this VM, if not at
+#                               its address at home, such as https://opencode.your-tailnet.ts.net
+set -euo pipefail
+# shellcheck disable=SC1091
+. /etc/opencode-lab/lab.env
+cd /home/opencode
+exec runuser --pty -u opencode -- env HOME=/home/opencode /usr/local/bin/opencode pair --url "${1:-http://$LAN_IP:4096}"

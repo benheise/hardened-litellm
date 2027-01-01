@@ -1,0 +1,10 @@
+[Unit]
+Description=Nightly check for a newer OpenCode
+
+[Timer]
+OnCalendar=*-*-* 04:45
+RandomizedDelaySec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

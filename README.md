@@ -151,6 +151,7 @@ What "private" means here, and what it doesn't:
 - The Pi still sees the prompts. Neither the egress proxy nor DeepInfra does. Tinfoil could only by publishing a release that reads them, which everyone could see in its log.
 - DeepInfra can read what you send to the everyday model. It says that it neither stores nor trains on it.
 - Anthropic and OpenAI handle prompts under their API terms.
+- To use OpenCode from a phone, tablet or browser, and to let it run test VMs on a Proxmox server, see [OpenCode VM for a Proxmox lab](proxmox/README.md).
 - OpenCode's own web tools, plugins and MCP servers connect from your computer, not through the Pi. A repository can also bring its own OpenCode settings, with other providers; for code you don't trust, start OpenCode with `OPENCODE_DISABLE_PROJECT_CONFIG=1`.
 
 ### Open WebUI's settings
