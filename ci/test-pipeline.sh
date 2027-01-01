@@ -2,18 +2,19 @@
 # Run whole pipelines with the real LangGraph and the real OpenCode, and
 # stand-ins for LiteLLM's models and the lab's VMs.
 #
-#   ci/test-pipeline.sh PYTHON OPENCODE [flow|fixes|limits|trouble|everyday]
+#   ci/test-pipeline.sh PYTHON OPENCODE [flow|fixes|attacks|answers|limits|trouble|crashes|everyday]
 #
-# Without a part, all of them run at the same time. PYTHON has pipeline/requirements.txt installed. Needs git, jq. Not for a
+# Without a part, all of them run, as many at a time as there are processors. PYTHON has pipeline/requirements.txt installed. Needs git, jq. Not for a
 # machine with settings in /etc/opencode: the service hides these, this doesn't.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 if [[ -z "${3:-}" ]]; then
   logs=$(mktemp -d); rc=0
   trap 'rm -rf "$logs"' EXIT
-  for part in flow fixes limits trouble everyday; do "$0" "$1" "$2" "$part" >"$logs/$part" 2>&1 || touch "$logs/$part.failed" & done
-  wait
-  for part in flow fixes limits trouble everyday; do echo "--- $part"; cat "$logs/$part"; [[ ! -e "$logs/$part.failed" ]] || rc=1; done
+  # shellcheck disable=SC2016
+  printf '%s\n' flow fixes attacks answers limits trouble crashes everyday |
+    xargs -P "$(nproc)" -I{} sh -c '"$1" "$2" "$3" "{}" >"$4/{}" 2>&1 || touch "$4/{}.failed"' _ "$0" "$1" "$2" "$logs"
+  for part in flow fixes attacks answers limits trouble crashes everyday; do echo "--- $part"; cat "$logs/$part"; [[ ! -e "$logs/$part.failed" ]] || rc=1; done
   exit $rc
 fi
 python=$(realpath -s "$1") opencode=$(realpath "$2") repo=$PWD
@@ -22,7 +23,8 @@ t=$(mktemp -d)
 pids=()
 # shellcheck disable=SC2046
 trap 'kill "${pids[@]}" $(left runs) 2>/dev/null || true; sleep 0.5; rm -rf "$t" /tmp/pipeline-escaped' EXIT
-export NO_PROXY=127.0.0.1 no_proxy=127.0.0.1 PIPELINE_SOCKETS=$t/run-%s/sock
+export NO_PROXY=127.0.0.1 no_proxy=127.0.0.1
+sed "s#/run/pipeline-%s/sock#$t/run-%s/sock#" pipeline/pipeline >"$t/pipeline"; chmod +x "$t/pipeline"
 : >"$t/llm.log"
 python3 ci/pipeline/llm.py "$t/port" "$t/llm.log" & llm=$!; pids+=("$llm")
 for (( i = 0; i < 50; i++ )); do [[ ! -s "$t/port" ]] || break; sleep 0.1; done
@@ -47,7 +49,7 @@ serve() { # NAME [jq change to its settings]
 }
 unserve() { kill -"${2:-TERM}" "${service[$1]}"; wait "${service[$1]}" 2>/dev/null || true; rm -f "$t/run-$1/sock"; }
 work=$t/work
-p() { out=$(cd "$work" && "$repo/pipeline/pipeline" "$@" 2>&1) || true; }
+p() { out=$(cd "$work" && "$t/pipeline" "$@" 2>&1) || true; }
 begin() { p start "$1" <<<"$2"; id=$(grep -o "$1-[0-9a-f]\{6\}" <<<"$out" | head -1); p wait "$id"; }
 left() { grep -lsa "HOME=$t/.*$1" /proc/[0-9]*/environ | cut -d/ -f3 || true; } # processes of a run
 asked() { jq -rs --arg r "$1" '[.[] | select(.role == $r)] | length' "$t/llm.log"; }
@@ -83,7 +85,7 @@ claim "with the change only" test "$(git -C "$work" diff --name-only main "pipel
 claim "the current branch is untouched" test "$(git -C "$work" rev-parse main)" = "$base"
 claim "nothing in the task was run" test ! -e "$t/injected"
 claim "the test VM is gone" test -z "$(ls "$t/state-private/vms")"
-claim "it avoided the address in use" grep -q "\"address\":151" "$t/state-private/lab-vms"
+claim "it avoided the addresses in use" grep -q "\"address\":152" "$t/state-private/lab-vms"
 claim "only private models were asked, title included" test "$(jq -rs '[.[].model] | unique | join(" ")' "$t/llm.log")" = "deepseek-private glm-private kimi-private"
 claim "planner and reviewer can only read" test "$(jq -rs '[.[] | select(.role == "planner" or .role == "reviewer") | .tools | join(" ")] | unique | join("|")' "$t/llm.log")" = "glob grep read"
 out=$(jq -rs '[.[] | select(.role == "builder") | .tools | join(" ")] | unique | join("|")' "$t/llm.log")
@@ -103,9 +105,35 @@ p show "$id" log; claim "the log tells what happened" has "test: failed"
 
 : >"$t/llm.log"; begin private "fix-review"; p approve "$id" plan1; p wait "$id"
 claim "a bad review goes back to the builder" test "$(asked reviewer)" = 2
-p change "$id" <<<"louder"; p wait "$id"; claim "a wish at the end leads to a new build and review" has "waiting at result3"
+p change "$id" <<<"louder"; p wait "$id"; claim "a wish at the end leads to a new build and review" has "waiting at result"
+claim "the reviewer hears of the wish" test "$(jq -rs '[.[] | select(.role == "reviewer")][-1].messages | tostring | contains("louder")' "$t/llm.log")" = true
 p stop "$id"; p list; claim "a run can be stopped while it waits" has "$id: stopped"
 
+;;
+attacks)
+echo secret-of-the-service >"$t/secret"; mkdir "$t/outside"
+serve private
+begin private "escape"; p approve "$id" plan1; p wait "$id"
+claim "the builder can't leave the repository" test ! -e /tmp/pipeline-escaped
+claim "and the run goes on" has "waiting at result1"
+begin private "git-config"; p approve "$id" plan1; p wait "$id"
+claim "Git settings of the builder start nothing" test ! -e /tmp/pipeline-escaped
+claim "and are not in the change" hasnt "sub/.git"
+claim "a file that is hidden from diffs is listed" has "hidden.py"
+p show "$id" diff; claim "and shown" has "+hidden = 1"
+ln -s "$t/secret" "$work/secret-link"; ln -s "$t/outside" "$work/dir-link"; git -C "$work" add -A; git -C "$work" commit -qm links
+: >"$t/llm.log"; begin private "link"; p approve "$id" plan1; p wait "$id"
+claim "a link does not lead out of the repository" bash -c "! grep -q secret-of-the-service '$t/llm.log'"
+claim "nor does the builder get out through one" test "$(cat "$t/secret")$(ls "$t/outside")" = secret-of-the-service
+;;
+answers)
+serve private
+begin private "long"; claim "a plan that came in two parts is whole" has "the first half, the second half"
+p approve "$id" plan1; p wait "$id"; claim "a cut-off review keeps its findings" has "tried as often as it may"
+begin private "two-faced"; p approve "$id" plan1; p wait "$id"; claim "a review that passes and blocks is no pass" has "tried as often as it may"
+begin private "silent"; p approve "$id" plan1; p wait "$id"; claim "a builder without a word keeps its work" has "gave no summary"
+echo '.*' >"$work/.gitignore"; git -C "$work" add -Af; git -C "$work" commit -qm ignore
+begin private "hello"; p approve "$id" plan1; p wait "$id"; claim "an ignored test script is run all the same" has "Exit status: 0"
 ;;
 limits)
 serve private
@@ -123,14 +151,18 @@ claim "a review without a verdict is no pass" has "tried as often as it may"
 ;;
 trouble)
 serve private
-begin private "escape"; p approve "$id" plan1; p wait "$id"
-claim "the builder can't leave the repository" test ! -e /tmp/pipeline-escaped
-claim "and the run goes on" has "waiting at result1"
-
 touch "$t/state-private/lab-broken"; begin private "lab trouble"; p approve "$id" plan1; p wait "$id"
 claim "a broken lab pauses the run" has "the storage is full"
 rm "$t/state-private/lab-broken"; p continue "$id"; p wait "$id"; claim "and it goes on from there" has "waiting at result1"
 
+touch "$t/state-private/lab-changed"; begin private "busy lab"; p approve "$id" plan1; p wait "$id"; claim "another user's change to the lab is no problem" has "waiting at result1"
+touch "$t/state-private/lab-slow"; begin private "stopped VM"; p approve "$id" plan1
+for (( i = 0; i < 100; i++ )); do p show "$id" log; ! has "making a lab VM" || break; sleep 0.2; done
+sleep 1; unserve private KILL; rm "$t/state-private/lab-slow"; serve private; p wait "$id"
+claim "a VM that was being made is not left behind" test -z "$(ls "$t/state-private/vms")"
+;;
+crashes)
+serve private
 p start private <<<"slow"; id=$(grep -o "private-[0-9a-f]\{6\}" <<<"$out" | head -1); sleep 4
 unserve private KILL; serve private
 p wait "$id"; claim "a run survives a crash of the service" has "waiting at plan1"

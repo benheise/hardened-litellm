@@ -1,17 +1,17 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3 -I
 """Coding pipelines: plan, your yes, build, test in a lab VM, review, your yes.
 
   pipeline start private|everyday   start one in this Git repository; the task
                                     comes from standard input
   pipeline wait ID                  wait until it needs you or ends, up to 9 minutes
   pipeline show ID [PART]           what it made so far; PART is task, brief, plan, build,
-                                    tests, review, diff or log
+                                    files, tests, review, diff or log
   pipeline approve ID STEP          say yes to the plan or the result it waits with
   pipeline change ID                say what should be different (standard input)
   pipeline continue ID              go on after a pause
   pipeline stop ID                  end it
   pipeline fetch ID                 get the finished branch (approve does this too)
-  pipeline list                     all runs
+  pipeline list [private|everyday]  all runs, with what each step cost
 """
 import json
 import os
@@ -23,7 +23,10 @@ import tempfile
 import time
 
 NAMES = ("private", "everyday")
-SOCKETS = os.environ.get("PIPELINE_SOCKETS", "/run/pipeline-%s/sock")
+# What this runs has none of the caller's environment: a model can set variables.
+GIT = ["/usr/bin/git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"]
+ENV = {"PATH": "/usr/bin:/bin", "HOME": os.path.expanduser("~"), "LANG": "C.UTF-8", "GIT_TERMINAL_PROMPT": "0"}
+SOCKETS = "/run/pipeline-%s/sock"
 
 
 def die(text):
@@ -37,6 +40,8 @@ def call(name, request, upload=None, download=None):
         s.connect(SOCKETS % name)
     except FileNotFoundError:
         die(f"the {name} pipeline is not installed or not running. See: systemctl status pipeline@{name}")
+    except PermissionError:
+        die("run this as OpenCode's user: sudo -iu opencode")
     except OSError as e:
         die(f"can't reach the {name} pipeline ({e.strerror}). See: systemctl status pipeline@{name}")
     with s, s.makefile("rwb") as f:
@@ -69,7 +74,7 @@ def call(name, request, upload=None, download=None):
 
 
 def git(*args, check=True):
-    r = subprocess.run(["git", *args], capture_output=True, text=True)
+    r = subprocess.run([*GIT, *args], env=ENV, capture_output=True, text=True)
     if check and r.returncode:
         die(f"git {args[0]}: {r.stderr.strip()}")
     return r.stdout.strip() if r.returncode == 0 else ""
@@ -110,8 +115,11 @@ def start(name):
 
 
 def summary(a):
+    cached = [n for n in a["tokens"].values()]
+    read, hit = sum(n[0] + n[1] for n in cached), sum(n[1] for n in cached)
     print(f"{a['id']}: {a['status']}" + (f" at {a['step']}" if a["step"] else "") + f", {a['cost']:.2f} of {a['limit']:g} USD"
-          + (" (" + ", ".join(f"{k} {v:.2f}" for k, v in a["costs"].items()) + ")" if a["costs"] else ""))
+          + (" (" + ", ".join(f"{k} {v:.2f}" for k, v in a["costs"].items()) + ")" if a["costs"] else "")
+          + (f", {100 * hit // read}% of the input from cache" if read else ""))
 
 
 def report(a, seen=None):
@@ -129,19 +137,21 @@ def report(a, seen=None):
         print(f"To approve the plan: pipeline approve {run} {a['step']}\n{change}")
     elif a["status"] == "waiting" and a["step"].startswith("result"):
         tests = "\n".join(part("tests").splitlines()[-15:])
-        stat = [line[6:] for line in part("diff").splitlines() if line.startswith("+++ b/")]
-        print(f"\n--- WHAT WAS DONE\n{part('build')}\n\n--- FILES\n" + "\n".join(stat or ["(only deletions, or nothing)"]))
+        print(f"\n--- WHAT WAS DONE\n{part('build')}\n\n--- FILES\n" + (part("files") or "(nothing changed)"))
         print(f"\n--- TESTS (the end)\n{tests}\n\n--- REVIEW\n{part('review')}\n---")
         print(f"The whole change: pipeline show {run} diff\nTo approve the result: pipeline approve {run} {a['step']}\n{change}")
     elif a["status"] == "waiting":
-        print(f"\nIt tried as often as it may, and there are still problems.\n\n--- TESTS (the end)\n" + "\n".join(part("tests").splitlines()[-30:]) + f"\n\n--- REVIEW\n{part('review') or 'none'}\n---")
-        print(f"To let it try again: pipeline continue {run}\nTo give it advice: pipeline change {run}\nTo end it: pipeline stop {run}")
+        print(f"\nIt tried as often as it may, and there are still problems.\n\n--- WHAT WAS DONE\n{part('build')}\n\n--- TESTS (the end)\n" + "\n".join(part("tests").splitlines()[-30:]) + f"\n\n--- REVIEW\n{part('review') or 'none of this build'}\n---")
+        print(f"To let it try again: pipeline continue {run}\nTo give it advice: pipeline change {run}\nTo end it, without a branch: pipeline stop {run}")
     elif a["status"] == "paused":
-        print(f"Paused: {a['reason']}\nTo go on: pipeline continue {run}")
+        print(f"Paused: {a['reason']}\nTo go on: pipeline continue {run}\nTo end it: pipeline stop {run}")
     elif a["status"] == "done":
-        print(f"The work is the branch pipeline/{run}.")
+        if git("rev-parse", "-q", "--verify", f"refs/heads/pipeline/{run}", check=False):
+            print(f"The work is the branch pipeline/{run}.")
+        else:
+            print(f"Done. To get the branch, in the repository it was started in: pipeline fetch {run}")
     else:
-        print(f"Last: {a['last']}")
+        print(f"Last: {a['last']}" + ("" if a["status"] == "stopped" else f"\nStill working. Next: pipeline wait {run}"))
 
 
 def wait(run):
@@ -163,7 +173,7 @@ def fetch(run):
         if not git("rev-parse", "--git-dir", check=False):
             die(f"this folder is not in a Git repository. In the right one, run: pipeline fetch {run}")
         branch = f"pipeline/{run}"
-        r = subprocess.run(["git", "fetch", "-q", f"{t}/b", f"{branch}:{branch}"], capture_output=True, text=True)
+        r = subprocess.run([*GIT, "fetch", "-q", f"{t}/b", f"{branch}:{branch}"], env=ENV, capture_output=True, text=True)
         if r.returncode:
             die(f"the branch could not be added here: {r.stderr.strip()}\nIs this the repository it was started in? There, run: pipeline fetch {run}")
     print(f"The work is the branch {branch}. To look: git log -p -1 {branch}\nTo take it over: git merge {branch}")
@@ -171,7 +181,7 @@ def fetch(run):
 
 def main(args):
     do, rest = (args[0], args[1:]) if args else ("help", [])
-    count = {"start": (1, 1), "wait": (1, 1), "show": (1, 2), "approve": (2, 2), "change": (1, 1), "continue": (1, 1), "stop": (1, 1), "fetch": (1, 1), "list": (0, 0)}
+    count = {"start": (1, 1), "wait": (1, 1), "show": (1, 2), "approve": (2, 2), "change": (1, 1), "continue": (1, 1), "stop": (1, 1), "fetch": (1, 1), "list": (0, 1)}
     if do not in count or not count[do][0] <= len(rest) <= count[do][1]:
         print(__doc__.strip())
         sys.exit(0 if do in ("help", "-h", "--help") else 2)
@@ -182,8 +192,17 @@ def main(args):
     elif do == "fetch":
         fetch(rest[0])
     elif do == "list":
-        for name in NAMES:
-            if os.path.exists(SOCKETS % name):
+        for name in rest or NAMES:
+            if name not in NAMES:
+                die("there is private and everyday")
+            try:
+                os.stat(SOCKETS % name)
+                there = True
+            except FileNotFoundError:
+                there = False
+            except PermissionError:
+                there = True  # call() explains it
+            if there:
                 for a in call(name, {"do": "list"})["runs"]:
                     summary(a)
                     print("  " + a["task"].splitlines()[0][:100])

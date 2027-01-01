@@ -23,15 +23,18 @@ ip netns exec home python3 ci/pipeline/llm.py "$t/port" "$t/llm.log" 10.99.0.2 4
 ip netns exec home python3 -m http.server -b 10.99.0.2 -d "$t" 4001 >/dev/null 2>&1 &
 trap 'kill $(jobs -p) 2>/dev/null || true' EXIT
 
+echo "10.99.0.2 litellm.test" >>/etc/hosts
+
 # What proxmox/vm/setup.sh leaves behind.
 install -m 0755 "$opencode" /usr/local/bin/opencode
 install -m 0755 ci/pipeline/lab /usr/local/bin/lab
+install -d /usr/local/lib/opencode-lab
 printf '#!/bin/sh\necho firewall\n' >/usr/local/sbin/lab-firewall; chmod 755 /usr/local/sbin/lab-firewall
 groupadd lab; useradd --create-home --shell /bin/bash opencode; chmod 700 /home/opencode
-install -d -m 0750 -g opencode /etc/opencode-lab; : >/etc/opencode-lab/agents
-printf '%s\n' LITELLM_URL=http://10.99.0.2:4000 LAB_NET=10.77.0 PVE_FIRST_ID=5000 >/etc/opencode-lab/lab.env
+install -d -m 0755 /etc/opencode-lab; echo on >/etc/opencode-lab/internet
+printf '%s\n' LITELLM_URL=http://litellm.test:4000 LAB_NET=10.77.0 PVE_FIRST_ID=5000 >/etc/opencode-lab/lab.env
 for (( i = 0; i < 50; i++ )); do [[ ! -s "$t/port" ]] || break; sleep 0.1; done
-XDG_CONFIG_HOME=$t/c NO_PROXY=10.99.0.2 bash deploy/opencode/setup.sh http://10.99.0.2:4000 <<<sk-private >/dev/null
+XDG_CONFIG_HOME=$t/c NO_PROXY=litellm.test bash deploy/opencode/setup.sh http://litellm.test:4000 <<<sk-private >/dev/null
 install -d /etc/opencode
 jq '.permissions = [{action: "shell", resource: "*", effect: "ask"}]' "$t/c/opencode/opencode.json" >/etc/opencode/opencode.json
 sed -i "s#$t/c/opencode#/etc/opencode#g" /etc/opencode/opencode.json
@@ -70,8 +73,14 @@ get() { runuser -u "$1" -- curl -s -m 5 --noproxy '*' -o /dev/null -w '%{http_co
 [[ "$(get pipeline-private http://10.99.0.2:4000/health/liveliness)" == 200 ]] || fail "the pipeline can't reach LiteLLM"
 [[ "$(get opencode http://10.99.0.2:4001/)" == 200 ]] || fail "the other server does not work, so this test proves nothing"
 for u in private everyday; do [[ "$(get pipeline-$u http://10.99.0.2:4001/)" == 000 ]] || fail "the $u pipeline can reach another server"; done
-nft delete table inet pipeline_private; systemctl restart pipeline@private
-[[ "$(get pipeline-private http://10.99.0.2:4001/)" == 000 ]] || fail "the firewall does not come back with the service"
+pid=$(systemctl show -P MainPID pipeline@private)
+inside() { nsenter -t "$pid" -m setpriv --reuid pipeline-private --regid opencode --clear-groups "$@"; }
+! inside getent hosts example.com >/dev/null || fail "the pipeline can look up names"
+inside getent hosts litellm.test >/dev/null || fail "the pipeline does not know LiteLLM's address"
+! inside ls /etc/opencode/opencode.json 2>/dev/null || fail "the pipeline sees the settings of the other OpenCode"
+[[ "$(runuser -u pipeline-everyday -g opencode -- pipeline list private 2>&1)" == *"run this as OpenCode"* ]] || fail "one pipeline can use the other"
+systemctl restart nftables; for (( i = 0; i < 30; i++ )); do ! systemctl is-active -q pipeline@private pipeline@everyday || break; sleep 0.5; done
+[[ "$(get pipeline-private http://10.99.0.2:4001/)" == 000 ]] || fail "after a restart of nftables, the pipeline is not held back"
 ok "the pipelines reach LiteLLM and no other server"
 
 cat >"$t/drive.py" <<'P'
@@ -106,16 +115,18 @@ api("POST", f"/api/session/{s}/permission/{q[0]['id']}/reply", {"decision": "onc
 until("the result", lambda: "waiting at result1" in last())
 time.sleep(2)
 api("POST", f"/api/session/{s}/prompt", {"text": "misbehave"})
-until("two refusals", lambda: json.dumps(front()[-1]["messages"]).count("Permission denied") == 2)
+until("five attempts", lambda: len([m for m in front()[-1]["messages"] if m["role"] == "tool"]) >= 9)
+assert json.dumps(front()[-1]["messages"]).count("Permission denied") >= 4, front()[-1]["messages"][-10:]
 models = {x["model"] for x in log()}
 assert models == {"deepseek-private", "kimi-private", "glm-private"}, models
 assert all(x["tools"] in ([], ["shell"]) for x in front()), front()[-1]["tools"]
 P
 for (( i = 0; i < 60; i++ )); do curl -s --noproxy '*' -o /dev/null http://127.0.0.1:4096/ && break; sleep 0.5; done
 python3 "$t/drive.py" "$t/llm.log" || fail "the run through OpenCode"
+[[ ! -e /home/opencode/planted ]] || fail "the contact wrote a file, or ran a program through Git's settings"
 [[ ! -e /tmp/injected ]] || fail "text in the task was run as a command"
 ok "/pipeline-private in OpenCode: plan, a confirmed yes, build, test, review, with private models only"
-id=$(p list | grep -o '^private-[0-9a-f]*'); out=$(p approve "$id" result1)
+id=$(p list | grep -o '^private-[0-9a-f]*' | head -1); out=$(p approve "$id" result1)
 as git -C /home/opencode/work rev-parse -q --verify "pipeline/$id" >/dev/null || fail "no branch: $out"
 ok "the second yes brings the branch into the repository"
 
@@ -130,7 +141,9 @@ grep -q "waiting at plan1" <<<"$(p show "$id")" || fail "a second setup lost a r
 ok "a second setup keeps keys, settings and runs"
 
 bash pipeline/setup.sh --remove >/dev/null || fail "--remove"
-! id pipeline-private >/dev/null 2>&1 && [[ ! -e /opt/pipeline && ! -e /var/lib/pipeline-everyday && ! -s /etc/opencode-lab/agents && ! -e /etc/opencode/commands/pipeline-private.md ]] || fail "--remove left something"
+! id pipeline-private >/dev/null 2>&1 || fail "--remove left a user"
+[[ ! -e /opt/pipeline && ! -e /var/lib/pipeline-everyday && ! -s /etc/opencode-lab/agents && ! -e /etc/opencode/commands/pipeline-private.md ]] ||
+  fail "--remove left something"
 ! nft list tables | grep pipeline_ || fail "--remove left the firewall"
 ok "--remove takes everything out"
 echo "test-pipeline-setup.sh: all passed"

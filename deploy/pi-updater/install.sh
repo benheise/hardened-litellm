@@ -741,7 +741,11 @@ print(json.dumps({"present": [n for n in (*everyday, *private) if n in names],
   # long as its marker, or one of its models, is there.
   for b in "glm glm-everyday glm-private" "opencode deepseek-everyday deepseek-private kimi-private"; do
     read -r mark wanted <<<"$b"
-    if grep -q ">>> $mark" "$t/config.yaml" || jq -e --arg w "$wanted" '.present - (.present - ($w | split(" "))) | length > 0' <<<"$found" >/dev/null; then continue; fi
+    if grep -q ">>> $mark" "$t/config.yaml" || jq -e --arg w "$wanted" '.present - (.present - ($w | split(" "))) | length > 0' <<<"$found" >/dev/null; then
+      lacks=$(jq -r --arg w "$wanted" '($w | split(" ")) - .present | join(", ")' <<<"$found")
+      [ -z "$lacks" ] || warn "$DIR/config.yaml has no $lacks. If you want it, copy its entry from $SRC/deploy/config.yaml and run this again."
+      continue
+    fi
     block=$(sed -n "/^  # >>> $mark/,/^  # <<< $mark/p" "$SRC/deploy/config.yaml" | sed 's/^  //')
     # As far to the right as the list's first item.
     indent=$(awk '/^model_list:/ { on = 1; next } on && /^ *- / { sub(/-.*/, ""); print; exit } on && /^[^ #]/ { exit }' "$t/config.yaml")

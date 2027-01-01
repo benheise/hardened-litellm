@@ -2,6 +2,10 @@
 Description=Coding pipeline: %i
 Wants=network-online.target
 After=network-online.target nftables.service
+# A restart of nftables drops this pipeline's rules. Then it restarts too, which
+# brings them back.
+Requires=nftables.service
+PartOf=nftables.service
 
 [Service]
 User=pipeline-%i
@@ -25,6 +29,10 @@ TimeoutStopSec=20
 # The OpenCode inside takes settings from /etc/opencode before its own, and
 # those are for the OpenCode you talk to, with another key.
 TemporaryFileSystem=/etc/opencode:ro
+# LiteLLM's address is in this file, and no other name can be looked up: a lookup
+# could carry data out.
+BindReadOnlyPaths=/etc/opencode-pipeline/hosts:/etc/hosts
+InaccessiblePaths=-/run/systemd/resolve -/run/dbus -/run/nscd -/etc/opencode-lab/token
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 ProtectSystem=strict

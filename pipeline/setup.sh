@@ -24,11 +24,10 @@ say() { printf '\n== %s\n' "$*"; }
 
 if [[ "${1:-}" == --remove ]]; then
   for name in private everyday; do
-    lab=/var/lib/pipeline-$name/lab/vms.auto.tfvars.json
     systemctl stop "pipeline@$name" 2>/dev/null || true
-    if [[ -s "$lab" && "$(jq '.vms | length' "$lab")" != 0 ]]; then
+    if [[ -e "/var/lib/pipeline-$name/lab-changing" ]]; then
       systemctl start "pipeline@$name" || true
-      die "the $name pipeline still has a test VM. It is being deleted now; run this again in a few minutes (journalctl -u pipeline@$name)."
+      die "the $name pipeline still has a test VM. It is being deleted now; run this again in a few minutes. If that doesn't help, see: lab list (journalctl -u pipeline@$name)."
     fi
     systemctl disable -q "pipeline@$name" 2>/dev/null || true
     nft delete table inet "pipeline_$name" 2>/dev/null || true
@@ -49,7 +48,7 @@ fi
 [[ -s "$labconf/lab.env" && -x /usr/local/bin/opencode && -x /usr/local/bin/lab ]] || die "this is not the OpenCode VM. Set that up first: proxmox/README.md"
 # shellcheck disable=SC1091
 . "$labconf/lab.env"
-[[ -f "$labconf/agents" ]] || die "the lab in this VM is from an older version. First: sudo bash proxmox/vm/setup.sh"
+[[ -S /run/opencode-lab.sock || -e /usr/local/lib/opencode-lab ]] || die "the lab in this VM is from an older version. First: sudo bash proxmox/vm/setup.sh"
 [[ -n "${LITELLM_URL:-}" ]] || die "OpenCode is not connected to LiteLLM yet. First: sudo bash proxmox/vm/setup.sh --litellm http://192.168.1.2:4000"
 
 new=$(mktemp -d)
@@ -123,6 +122,18 @@ install -m 0644 "$here/vm/pipeline@.service" /etc/systemd/system/
 systemctl daemon-reload
 
 install -d -m 0755 "$conf" /etc/opencode/agents /etc/opencode/commands
+# The services can't look up names, so LiteLLM's address is written down. Run
+# this again if it changes.
+host=${LITELLM_URL#*://}; host=${host%%[:/]*}
+{
+  echo "127.0.0.1 localhost"
+  if [[ ! "$host" =~ ^[0-9.]+$ ]]; then
+    ip=$(getent ahostsv4 "$host" | awk 'NR == 1 {print $1}')
+    [[ -n "$ip" ]] || die "can't find the address of $host"
+    echo "$ip $host"
+  fi
+} >"$conf/hosts.new"
+mv "$conf/hosts.new" "$conf/hosts"
 for name in "${names[@]}"; do
   say "Setting up the $name pipeline"
   user=pipeline-$name home=/var/lib/pipeline-$name
@@ -134,6 +145,7 @@ for name in "${names[@]}"; do
   as() { runuser -u "$user" -- env HOME="$home" PATH=/usr/local/bin:/usr/bin:/bin "$@"; }
   # Its own list of lab VMs: `lab` keeps each user to the VMs on their list.
   usermod -aG lab "$user"
+  touch "$labconf/agents"; chmod 644 "$labconf/agents"
   grep -qxF "$user" "$labconf/agents" || echo "$user" >>"$labconf/agents"
   as mkdir -p -m 0700 "$home/lab"
   as test -s "$home/lab/vms.auto.tfvars.json" || echo '{"vms": {}}' | as sh -c 'cat >"$1"' _ "$home/lab/vms.auto.tfvars.json"

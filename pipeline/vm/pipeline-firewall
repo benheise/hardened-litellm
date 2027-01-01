@@ -11,8 +11,9 @@ url=$(jq -er .litellm "/etc/opencode-pipeline/$name.json")
 host=${url#*://}; host=${host%%/*}
 case "$url" in *://*:*) port=${host##*:} ;; https:*) port=443 ;; *) port=80 ;; esac
 host=${host%:*}
-ip=$(getent ahostsv4 "$host" | awk 'NR == 1 {print $1}')
-[[ -n "$ip" ]] || { echo "can't find the address of $host" >&2; exit 1; }
+ip=$host
+[[ "$ip" =~ ^[0-9.]+$ ]] || ip=$(awk -v h="$host" '$2 == h {print $1}' /etc/opencode-pipeline/hosts)
+[[ -n "$ip" ]] || { echo "$host is not in /etc/opencode-pipeline/hosts; run pipeline/setup.sh again" >&2; exit 1; }
 lab=""
 if [[ -f /etc/opencode-lab/lab.env ]]; then
   # shellcheck disable=SC1091
@@ -32,9 +33,8 @@ table inet pipeline_$name {
     ct state established,related accept
     ip daddr $ip tcp dport $port accept
     $lab
-    # OpenCode talks to itself over this. Names are looked up here, and LiteLLM's only.
-    oifname "lo" meta l4proto { tcp, udp } th dport != 53 accept
-    ip daddr 127.0.0.53 udp dport 53 accept
+    # OpenCode talks to itself over this. Names can't be looked up (pipeline@.service).
+    oifname "lo" tcp dport != { 22, 53, 4096 } accept
     reject
   }
 }

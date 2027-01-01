@@ -5,7 +5,9 @@
     "build": "pi-private/deepseek-private",
     "review": "pi-private/glm-private",
     "effort": {
+      "scout": "low",
       "plan": "high",
+      "build": "high",
       "review": "high"
     },
     "max_output": 32768,
@@ -20,7 +22,9 @@
     "build": "pi-everyday/deepseek-everyday",
     "review": "pi-everyday/glm-everyday",
     "effort": {
+      "scout": "low",
       "plan": "high",
+      "build": "high",
       "review": "high"
     },
     "max_output": 32768,

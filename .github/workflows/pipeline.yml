@@ -27,7 +27,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: shellcheck -x pipeline/setup.sh pipeline/vm/pipeline-firewall ci/test-pipeline.sh ci/test-pipeline-setup.sh ci/pipeline/lab
+      - run: shellcheck -x -e SC2016 pipeline/setup.sh pipeline/vm/pipeline-firewall ci/test-pipeline.sh ci/test-pipeline-setup.sh ci/pipeline/lab
       - name: OpenCode, LangGraph
         run: |
           mkdir /tmp/oc && cd /tmp/oc && npm pack --silent "$OPENCODE" && tar -xzf ./*.tgz

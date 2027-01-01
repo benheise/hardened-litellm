@@ -7,15 +7,19 @@ model. This file is the service; people and OpenCode talk to it through the
 
     python runner.py private        (systemd: pipeline@private.service)
 """
+import collections
 import json
 import os
+import pwd
 import queue
 import re
 import secrets
 import shutil
 import signal
+import socket
 import socketserver
 import sqlite3
+import struct
 import subprocess
 import sys
 import threading
@@ -38,6 +42,7 @@ KEY = Path(os.environ.get("CREDENTIALS_DIRECTORY", "/nonexistent")) / "litellm-k
 STATE = Path(os.environ["STATE_DIRECTORY"])
 SOCKET = Path(os.environ["RUNTIME_DIRECTORY"]) / "sock"
 RUNS = STATE / "runs"
+UPLOADS = STATE / "uploads"
 LAB = STATE / "lab"
 TEST_SCRIPT = ".pipeline-test.sh"
 MAX_UPLOAD = 1 << 30
@@ -57,7 +62,8 @@ lock = threading.RLock()
 
 
 class Run:
-    """runs/ID: run.json (status and cost), repo/, and what each step produced."""
+    """runs/ID: run.json (status and cost), repo/ (the files that OpenCode works
+    on), git/ (their history, which it never sees), and what each step produced."""
 
     def __init__(self, run_id):
         if not re.fullmatch(re.escape(NAME) + r"-[0-9a-f]{6}", run_id):
@@ -100,23 +106,22 @@ def tail(text, size):
 current = {"run": None, "proc": None}
 
 
-def execute(run, args, *, cwd=None, env=None, stdin="", on_line=None, watch=None, ok=(0,), out=None):
+def execute(run, args, *, cwd=None, env=None, stdin="", on_line=None, watch=None, ok=(0,), limit=4_000_000, minutes=None):
     """Run a program until it ends, or until the run is stopped or `watch` objects.
 
-    Returns its output. A status that is not in `ok` is a CalledProcessError."""
+    Returns its output, the last `limit` characters of it. A status that is not in `ok` is a CalledProcessError."""
     if run and run.get()["stop"]:
         raise Stopped
     proc = subprocess.Popen(args, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
-    lines, last = [], [time.time()]
+    lines, size, began = collections.deque(), [0], time.time()
 
     def read():
         for raw in proc.stdout:
-            last[0] = time.time()
             line = raw.decode(errors="replace")
             lines.append(line)
-            if out:
-                out.write(line)
-                out.flush()
+            size[0] += len(line)
+            while limit and size[0] > limit and len(lines) > 1:
+                size[0] -= len(lines.popleft())
             if on_line:
                 on_line(line)
 
@@ -139,7 +144,9 @@ def execute(run, args, *, cwd=None, env=None, stdin="", on_line=None, watch=None
                 raise Stopped
             if watch and time.time() - beat > 15:
                 beat = time.time()
-                watch(last[0])
+                watch()
+            if minutes and time.time() - began > minutes * 60:
+                raise Paused(f"'{' '.join(args)[:80]}' did not end within {minutes} minutes")
             time.sleep(0.2)
         reader.join(10)
     finally:
@@ -158,13 +165,42 @@ def execute(run, args, *, cwd=None, env=None, stdin="", on_line=None, watch=None
     return text
 
 
-GIT_ENV = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": str(STATE), "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0", "LANG": "C.UTF-8",
+GIT_ENV = {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "GIT_CONFIG_NOSYSTEM": "1", "GIT_TERMINAL_PROMPT": "0", "LANG": "C.UTF-8",
            **{f"GIT_{who}_{what}": value for who in ("AUTHOR", "COMMITTER") for what, value in (("NAME", "OpenCode pipeline"), ("EMAIL", "pipeline@localhost"))}}
+# The repository's files come from strangers and models. So its Git folder is not
+# among them, where a model could add a program to its settings, and a link is
+# written as a small text file, so that no step follows it out of the folder.
+GIT_SAFE = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "core.symlinks=false", "-c", "core.quotePath=false", "-c", "protocol.allow=never"]
+# These win over any .gitattributes: nothing is hidden from a diff or left out
+# of the copy for the test VM.
+ATTRIBUTES = "* !diff !filter !merge -export-ignore -export-subst\n"
+
+
+def git_command(d, *args):
+    return ["git", *GIT_SAFE, f"--git-dir={d / 'git'}", f"--work-tree={d / 'repo'}", *args]
 
 
 def git(run, *args):
-    # Without hooks: the repository's contents come from a model.
-    return execute(run, ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", *args], cwd=run.repo, env=GIT_ENV)
+    return execute(run, git_command(run.dir, *args), cwd=run.repo, env=GIT_ENV, limit=None)
+
+
+def reset(run, commit):
+    """The files as in this commit, without what a cut-off attempt left."""
+    remove_git_folders(run)
+    git(run, "reset", "-q", "--hard", commit)
+    git(run, "clean", "-q", "-ffdx")
+
+
+def remove_git_folders(run):
+    """A repository inside the repository would hide its files from the review."""
+    for found, folders, files in os.walk(run.repo, topdown=True):
+        for name in [n for n in folders + files if n.lower() == ".git"]:
+            p = Path(found, name)
+            if p.is_dir() and not p.is_symlink():
+                shutil.rmtree(p)
+            else:
+                p.unlink()
+        folders[:] = [n for n in folders if n.lower() != ".git"]
 
 
 # --------------------------------------------------------------- steps by OpenCode
@@ -184,7 +220,8 @@ def opencode_config(role):
     allow = ["read", "glob", "grep"] + (["edit"] if role == "build" else [])
     permissions = [{"action": "*", "resource": "*", "effect": "deny"}]
     permissions += [{"action": a, "resource": "*", "effect": "allow"} for a in allow]
-    permissions += [{"action": a, "resource": "*", "effect": "deny"} for a in ("external_directory",)]
+    permissions += [{"action": "edit", "resource": p, "effect": "deny"} for p in (".git", ".git/*", "*/.git", "*/.git/*")]
+    permissions += [{"action": "external_directory", "resource": "*", "effect": "deny"}]
     provider = json.loads(json.dumps(CONF["provider"]))
     for p in provider.values():
         for m in p["models"].values():
@@ -216,8 +253,11 @@ def ask(run, role, prompt):
     config = home / "opencode.json"
     write(config, json.dumps(opencode_config(role)))
     env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "HOME": str(home), "LANG": "C.UTF-8", "OPENCODE_CONFIG": str(config),
-           "OPENCODE_DISABLE_PROJECT_CONFIG": "1", "OPENCODE_DISABLE_MODELS_FETCH": "1", "OPENCODE_DISABLE_CLAUDE_CODE": "1", "OPENCODE_DISABLE_AUTOUPDATE": "1"}
-    answer, errors, missed = [], [], [0]
+           "OPENCODE_DISABLE_PROJECT_CONFIG": "1", "OPENCODE_DISABLE_MODELS_FETCH": "1", "OPENCODE_DISABLE_CLAUDE_CODE": "1", "OPENCODE_DISABLE_AUTOUPDATE": "1",
+           # Whatever OpenCode does with Git, no setting of the repository can start a program.
+           "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_COUNT": "2", "GIT_CONFIG_KEY_0": "core.fsmonitor", "GIT_CONFIG_VALUE_0": "false",
+           "GIT_CONFIG_KEY_1": "core.hooksPath", "GIT_CONFIG_VALUE_1": "/dev/null"}
+    answer, errors, missed, cut_off = [], [], [0], [False]
     run.log(f"{role}: {CONF[role]} starts")
 
     def on_line(line):
@@ -230,14 +270,21 @@ def ask(run, role, prompt):
             return
         kind = event.get("type")
         if kind == "step_start":
-            answer.clear()  # the answer is the text after the last tool call
+            if not cut_off[0]:  # the answer is the text after the last tool call...
+                answer.clear()
         elif kind == "text":
             answer.append(part.get("text", ""))
         elif kind == "step_finish":
+            cut_off[0] = part.get("reason") == "length"  # ...and a long one comes in parts
+            tokens = part.get("tokens") or {}
+            cache = tokens.get("cache") or {}
             cost, meta = float(part.get("cost") or 0), run.get()
             costs = meta["costs"]
             costs[role] = round(costs.get(role, 0) + cost, 6)
-            run.set(cost=round(meta["cost"] + cost, 6), costs=costs)
+            count = meta["tokens"].setdefault(role, [0, 0, 0])
+            for i, n in enumerate((tokens.get("input") or 0, cache.get("read") or 0, (tokens.get("output") or 0) + (tokens.get("reasoning") or 0))):
+                count[i] += int(n)
+            run.set(cost=round(meta["cost"] + cost, 6), costs=costs, tokens=meta["tokens"])
         elif kind == "tool_use":
             state = part.get("state") or {}
             target = (state.get("input") or {})
@@ -245,7 +292,7 @@ def ask(run, role, prompt):
         elif kind == "error":
             errors.append(json.dumps(event.get("error") or event)[:1000])
 
-    def watch(_last):
+    def watch():
         meta = run.get()
         if meta["cost"] >= meta["limit"]:
             raise Paused(f"the run has used its {meta['limit']:g} USD. Continuing allows another {CONF['limit_usd']:g} USD")
@@ -257,8 +304,13 @@ def ask(run, role, prompt):
     try:
         execute(run, command, cwd=run.repo, env=env, stdin=prompt, on_line=on_line, watch=watch)
     except subprocess.CalledProcessError as e:
-        raise Paused(f"OpenCode failed in the step '{role}': {tail(' '.join(errors) or e.output, 800)}") from None
-    text = "\n".join(answer).strip()
+        if "empty-response" not in " ".join(errors) and "truncated" not in " ".join(errors):
+            raise Paused(f"OpenCode failed in the step '{role}': {tail(' '.join(errors) or e.output, 800)}") from None
+    text = "".join(answer).strip()
+    if "truncated" in " ".join(errors):
+        raise Paused(f"the model ran out of room in the step '{role}'. Raise max_output in /etc/opencode-pipeline/{NAME}.json, or lower effort for this step, then restart the service")
+    if not text and role == "build" and git(run, "status", "--porcelain", "--ignored"):
+        text = "(The builder gave no summary.)"  # its files are there, and paid for
     if errors and not text:
         raise Paused(f"the model failed in the step '{role}': {tail(' '.join(errors), 800)}")
     if not text:
@@ -273,46 +325,54 @@ def lab(run, *args, ok=(0,), **more):
     return execute(run, [os.environ.get("LAB", "lab"), *args], env=env, ok=ok, **more)
 
 
-def set_vms(run, vms):
-    """Make the lab have exactly these VMs of this pipeline. The list and its
-    OpenTofu state are this pipeline's own, so no other VM can be in them."""
+def set_vms(vms):
+    """Make the lab have exactly these VMs of this pipeline. Each Linux user has a
+    list of its own, so no other VM can be touched.
+
+    Not as part of a run: stopping the run must not cut this off."""
+    marker = STATE / "lab-changing"  # there until the lab is known to be empty
+    marker.touch()
     write(LAB / "vms.auto.tfvars.json", json.dumps({"vms": vms}))
-    lab(run, "plan")
-    lab(run, "apply")
+    for attempt in range(3):
+        lab(None, "plan", minutes=30)
+        try:
+            lab(None, "apply", minutes=30)
+            break
+        except subprocess.CalledProcessError as e:
+            # Someone else changed the lab between the two.
+            if attempt == 2 or "another user changed" not in e.output:
+                raise
+    if not vms:
+        marker.unlink()
 
 
 def remove_vms(run=None):
-    """Delete this pipeline's VM, if there is one. Repeat-safe."""
-    f = LAB / "vms.auto.tfvars.json"
-    if CONF["tests"] == "lab" and f.exists() and json.loads(f.read_text())["vms"]:
-        # Not as part of the run: a stopped run has to clean up too.
+    """Delete this pipeline's VM, if there may be one. Repeat-safe."""
+    if CONF["tests"] == "lab" and (STATE / "lab-changing").exists():
         try:
-            set_vms(None, {})
-        except subprocess.CalledProcessError as e:
+            set_vms({})
+        except (subprocess.CalledProcessError, Paused) as e:  # tried again before the next test, and each hour
+            text = f"the test VM could not be deleted: {tail(getattr(e, 'output', '') or str(e), 300)}"
+            print(text, file=sys.stderr, flush=True)
             if run:
-                run.log(f"the test VM could not be deleted: {tail(e.output, 200)}")
-            # Keep it on the list, so that it is tried again.
-            write(f, json.dumps({"vms": {"leftover": {"address": CONF["addresses"][0]}}}))
+                run.log(text)
 
 
 def place():
     """What the planner and the builder have to know about the test VM."""
     if CONF["tests"] != "lab":
         return "There is no VM for tests at the moment, so nobody will run the test script before a person looks at the result. Write it all the same."
-    try:
-        internet = Path(os.environ.get("LAB_INTERNET", "/etc/opencode-lab/internet")).read_text().strip() == "on"
-    except OSError:
-        internet = False
-    if internet:
+    if lab(None, "internet", minutes=1).strip() == "on":
         return "The test VM has internet access, so the test script can install packages."
     return ("The test VM has NO internet access: the test script can't download anything. It has what Ubuntu Server comes with, such as bash, "
             "Python 3 with its standard library, and git. If real tests need more, say so in your answer, so that the person can turn the internet on.")
 
 
 def free_address(run):
-    used = {int(m) for m in re.findall(r"^(\d+)\t", lab(run, "list"), re.M)}
+    listed = json.loads(lab(run, "list", "--json", minutes=5))
+    used = {int(v["address"].rsplit(".", 1)[1]) for v in listed if "." in str(v["address"])} | {v["id"] - CONF["first_id"] for v in listed}
     for address in range(CONF["addresses"][0], CONF["addresses"][1] + 1):
-        if CONF["first_id"] + address not in used:
+        if address not in used:
             return address
     raise Paused("the lab has no free address for a test VM")
 
@@ -320,14 +380,13 @@ def free_address(run):
 def test_in_lab(run):
     """Run the test script in a new VM. Returns (passed, output)."""
     name = "pipe-" + run.id
-    log = run.dir / "tests"
     try:
         remove_vms(run)
         run.log("test: making a lab VM")
-        set_vms(run, {name: {"address": free_address(run)}})
+        set_vms({name: {"address": free_address(run)}})
         for _ in range(60):
             try:
-                lab(run, "ssh", name, "cloud-init status --wait >/dev/null; true")
+                lab(run, "ssh", name, "cloud-init status --wait >/dev/null; true", minutes=10)
                 break
             except subprocess.CalledProcessError:
                 time.sleep(5)
@@ -335,20 +394,23 @@ def test_in_lab(run):
             raise Paused("the test VM does not answer")
         archive = run.dir / "work.tar"
         git(run, "archive", "--format=tar", "-o", str(archive), "HEAD")
-        lab(run, "copy", str(archive), f"{name}:work.tar")
-        mark = "pipeline-" + secrets.token_hex(8)
-        minutes = int(CONF["test_minutes"])
+        lab(run, "copy", str(archive), f"{name}:work.tar", minutes=30)
+        archive.unlink()
+        mark, minutes = "pipeline-" + secrets.token_hex(8), int(CONF["test_minutes"])
         run.log("test: running the test script")
-        with open(log, "w") as out:
-            text = lab(run, "ssh", name, f"mkdir work && tar -xf work.tar -C work && cd work && timeout -k 30 {minutes}m bash {TEST_SCRIPT} </dev/null 2>&1; code=$?; echo; echo {mark} $code", ok=range(256), out=out)
+        # Into files first: endless output stays in the VM, and a program that the
+        # script leaves running can't hold the connection open.
+        text = lab(run, "ssh", name, f"mkdir work && tar -xf work.tar -C work && cd work && {{ timeout -k 30 {minutes}m bash {TEST_SCRIPT} </dev/null >../output 2>&1; echo $? >../code; }}; "
+                   f"tail -c 200000 ../output; echo; echo {mark} $(cat ../code)", ok=range(256), minutes=minutes + 10)
         found = re.search(mark + r" (\d+)\s*$", text)
         if not found:
-            raise Paused("the connection to the test VM was lost")
+            raise Paused(f"the test could not be run: {tail(text, 500)}")
         code, text = int(found[1]), text[:found.start()].rstrip()
         if code == 124:
             text += f"\nStopped after {minutes} minutes."
-        write(log, text + f"\n\nExit status: {code}\n")
-        return code == 0, log.read_text()
+        text += f"\n\nExit status: {code}\n"
+        write(run.dir / "tests", text)
+        return code == 0, text
     except subprocess.CalledProcessError as e:
         raise Paused(f"the lab failed: {tail(e.output or str(e), 800)}") from None
     finally:
@@ -363,6 +425,7 @@ class State(TypedDict, total=False):
     brief: str       # the scout's notes for the planner
     plan: str
     plans: int
+    wishes: str      # what the person asked for after the plan; the newest counts
     feedback: str    # for the next plan or build
     builds: int      # since a person last said something
     passed: bool | None  # None: not tested
@@ -386,7 +449,7 @@ def scout(s):
 
 def plan(s):
     run = Run(s["run"])
-    git(run, "reset", "-q", "--hard", s["head"])
+    reset(run, s["head"])
     prompt = f"{task_text(run)}\n\n{place()}"
     if s.get("brief"):
         prompt += f"\n\nNotes from a smaller model that read the repository. They can be wrong; open a file where it matters:\n<notes>\n{s['brief']}\n</notes>"
@@ -408,21 +471,47 @@ def approve_plan(s):
     return {"decision": a["decision"], "feedback": a.get("text", ""), "builds": 0}
 
 
+def wishes(s):
+    return f"\n\nAfter the plan, the person asked for this. It counts for more than the plan:\n<wishes>\n{s['wishes']}\n</wishes>" if s.get("wishes") else ""
+
+
+def diff(run, *args):
+    return git(run, "diff", "--no-ext-diff", "--no-textconv", *args)
+
+
 def build(s):
     run = Run(s["run"])
-    git(run, "reset", "-q", "--hard", s["head"])  # what a cut-off attempt left
-    git(run, "clean", "-q", "-ffdx")
+    reset(run, s["head"])
     number = s.get("builds", 0) + 1
-    prompt = f"{task_text(run)}\n\n{place()}\n\nThe approved plan:\n<plan>\n{s['plan']}\n</plan>"
+    prompt = f"{task_text(run)}\n\n{place()}\n\nThe approved plan:\n<plan>\n{s['plan']}\n</plan>{wishes(s)}"
     if s["head"] != s["base"]:
         prompt += "\n\nThe repository already has your work so far."
     if s.get("feedback"):
         prompt += f"\n\nWhat has to be fixed now:\n{s['feedback']}"
+    elif s.get("wishes"):
+        prompt += "\n\nYour work so far was tested and reviewed. What is missing is the last of the person's wishes."
     text = ask(run, "build", prompt)
     write(run.dir / "build", text)
+    remove_git_folders(run)
     git(run, "add", "-A")
+    if (run.repo / TEST_SCRIPT).is_file():
+        git(run, "add", "-f", "--", TEST_SCRIPT)  # even if the project ignores such files
     git(run, "commit", "-q", "--allow-empty", "-m", f"Build {number}")
-    return {"head": git(run, "rev-parse", "HEAD").strip(), "builds": number, "feedback": "", "passed": None, "review": "", "verdict": ""}
+    head = git(run, "rev-parse", "HEAD").strip()
+    ignored = git(run, "ls-files", "--others", "--ignored", "--exclude-standard").strip()
+    write(run.dir / "ignored", ignored)
+    if ignored:
+        run.log(f"build: left out, because the project ignores them: {ignored}")
+    write(run.dir / "diff", diff(run, s["base"], head))
+    write(run.dir / "files", diff(run, "--name-status", s["base"], head))
+    for old in ("tests", "review"):  # of the build before
+        (run.dir / old).unlink(missing_ok=True)
+    return {"head": head, "builds": number, "passed": None, "verdict": ""}
+
+
+def open_review(s):
+    """A failed test must not make the builder forget what the review asked for."""
+    return f"The last review, which your newest work has to have dealt with:\n<review>\n{s['review']}\n</review>\n\n" if s.get("review") else ""
 
 
 def test(s):
@@ -432,53 +521,66 @@ def test(s):
         return {"passed": None}
     if not (run.repo / TEST_SCRIPT).is_file() or (run.repo / TEST_SCRIPT).is_symlink():
         write(run.dir / "tests", f"There is no {TEST_SCRIPT}.\n")
-        return {"passed": False, "feedback": f"You did not write {TEST_SCRIPT}."}
+        return {"passed": False, "feedback": open_review(s) + f"You did not write {TEST_SCRIPT}."}
     passed, text = test_in_lab(run)
     run.log("test: " + ("passed" if passed else "failed"))
-    return {"passed": passed, "feedback": "" if passed else f"The test script failed. The end of its output:\n<output>\n{tail(text, 20000)}\n</output>"}
+    return {"passed": passed, "feedback": "" if passed else open_review(s) + f"The test script failed. The end of its output:\n<output>\n{tail(text, 20000)}\n</output>"}
+
+
+LOCK_FILES = ("*.lock", "*package-lock.json", "*pnpm-lock.yaml", "*go.sum", "*.min.js", "*.min.css")
 
 
 def review(s):
     run = Run(s["run"])
-    diff = git(run, "diff", "--no-ext-diff", "--no-textconv", s["base"], s["head"])
-    write(run.dir / "diff", diff)
-    if len(diff) > 300000:
-        diff = git(run, "diff", "--no-ext-diff", "--no-textconv", "--stat", s["base"], s["head"]) + "\nThe change is too long to show. Read these files in the repository."
+    change = diff(run, s["base"], s["head"], "--", ".", *(f":(exclude){p}" for p in LOCK_FILES))
+    if len(change) > 300000:
+        change = "The change is too long to show. Read the files listed above in the repository."
     tests = "The tests passed." if s["passed"] else "The change was NOT tested, because this pipeline has no lab. Read the test script with more care."
-    text = ask(run, "review", f"{task_text(run)}\n\n<plan>\n{s['plan']}\n</plan>\n\n<change>\n{diff}\n</change>\n\n{tests} The end of the test output:\n<output>\n{tail(run.text('tests'), 20000)}\n</output>")
+    ignored = run.text("ignored")
+    prompt = (f"{task_text(run)}\n\n{place()}\n\n<plan>\n{s['plan']}\n</plan>{wishes(s)}\n\nFiles in the change (lock files and minified files are only listed):\n<files>\n{run.text('files')}\n</files>"
+              + (f"\n\nThe builder also wrote these, but the project ignores them, so they are NOT in the change:\n{tail(ignored, 2000)}" if ignored else "")
+              + f"\n\n<change>\n{change}\n</change>\n\nWhat the builder says about it, to be checked:\n<builder>\n{run.text('build')}\n</builder>\n\n{tests} The end of the test output:\n<output>\n{tail(run.text('tests'), 20000)}\n</output>")
+    for again in ("", "\n\nEnd with the line VERDICT: PASS or VERDICT: FIX."):
+        text = ask(run, "review", prompt + again)
+        found = set(re.findall(r"^\W*VERDICT:\W*(PASS|FIX)\b", text, re.M))
+        if found:
+            break
     write(run.dir / "review", text)
-    found = re.findall(r"^\W*VERDICT:\W*(PASS|FIX)\b", text, re.M)
     # Only a clear pass is one.
-    verdict = "pass" if found and set(found) == {"PASS"} else "fix"
-    run.log(f"review: {verdict}")
-    return {"review": text, "verdict": verdict, "feedback": "" if verdict == "pass" else f"A reviewer found this. Fix what is marked BLOCKING:\n<review>\n{text}\n</review>", "results": s.get("results", 0) + 1}
+    passed = found == {"PASS"} and not re.search(r"^\W*BLOCKING\b", text, re.M)
+    run.log(f"review: {'pass' if passed else 'fix'}")
+    return {"review": "" if passed else text, "verdict": "pass" if passed else "fix", "results": s.get("results", 0) + 1,
+            "feedback": "" if passed else f"A reviewer found this. Fix what is marked BLOCKING:\n<review>\n{text}\n</review>"}
+
+
+def wish(s, a):
+    return "\n\n".join(x for x in (s.get("wishes"), a.get("text")) if x)
 
 
 def stuck(s):
     a = person("stuck", s.get("results", 0) + 1)
-    return {"decision": a["decision"], "feedback": s["feedback"] + ("\n\nThe person in charge adds:\n" + a["text"] if a.get("text") else ""), "builds": 0}
+    return {"decision": a["decision"], "wishes": wish(s, a), "builds": 0}
 
 
 def approve_result(s):
     a = person("result", s["results"])
-    return {"decision": a["decision"], "feedback": "The person in charge wants this changed:\n" + a["text"] if a.get("text") else "", "builds": 0}
+    return {"decision": a["decision"], "wishes": wish(s, a), "builds": 0}
 
 
 def finish(s):
     """One commit on top of where it started, without the test script."""
     run = Run(s["run"])
-    git(run, "reset", "-q", "--hard", s["head"])
-    git(run, "clean", "-q", "-ffdx")
-    had = subprocess.run(["git", "cat-file", "-e", f"{s['base']}:{TEST_SCRIPT}"], cwd=run.repo, env=GIT_ENV, capture_output=True).returncode == 0
+    reset(run, s["head"])
     git(run, "reset", "-q", "--soft", s["base"])
-    if had:
+    if git(run, "ls-tree", s["base"], "--", TEST_SCRIPT):  # the project has one of its own
         git(run, "checkout", "-q", s["base"], "--", TEST_SCRIPT)
     else:
         git(run, "rm", "-q", "-f", "--ignore-unmatch", "--", TEST_SCRIPT)
     title = (run.text("task").strip().splitlines() or ["Pipeline"])[0][:70]
     git(run, "commit", "-q", "--allow-empty", "-m", title, "-m", f"Made by the {NAME} pipeline, run {run.id}.")
     git(run, "branch", "-f", f"pipeline/{run.id}", "HEAD")
-    write(run.dir / "diff", git(run, "diff", "--no-ext-diff", "--no-textconv", s["base"], "HEAD"))
+    write(run.dir / "diff", diff(run, s["base"], "HEAD"))
+    shutil.rmtree(run.dir / "opencode", ignore_errors=True)
     return {"head": git(run, "rev-parse", "HEAD").strip()}
 
 
@@ -513,7 +615,12 @@ def work():
     app = graph(SqliteSaver(db))
     clean_up(app)
     while True:
-        run = Run(jobs.get())
+        try:
+            run = Run(jobs.get(timeout=3600))
+        except queue.Empty:
+            remove_vms()
+            delete_old(app)
+            continue
         config = {"configurable": {"thread_id": run.id}, "recursion_limit": 1000}
         meta = run.get()
         if meta["status"] != "queued":
@@ -534,7 +641,7 @@ def work():
                 app.invoke(todo, config)
                 waiting = [i.value["step"] for i in app.get_state(config).interrupts]
             if waiting:
-                run.set(status="waiting", step=waiting[0], answer=None)
+                run.set(status="waiting", step=waiting[0], answer=None, starts=0)
                 run.log(f"waiting for a person: {waiting[0]}")
             else:
                 run.set(status="done", step="", answer=None)
@@ -556,23 +663,25 @@ def work():
 
 def clean_up(app):
     """At the start: go on with what was running, and delete what is old."""
-    try:
-        remove_vms()
-    except Exception as e:
-        print(f"old test VM: {e}", file=sys.stderr, flush=True)
+    remove_vms()
+    delete_old(app)
     for d in sorted(RUNS.iterdir()):
-        try:
-            run = Run(d.name)
-            meta = run.get()
-        except ValueError:
-            shutil.rmtree(d, ignore_errors=True)  # cut off while it was made
-            continue
-        if meta["status"] in ("done", "stopped") and time.time() - (d / "run.json").stat().st_mtime > KEEP_DAYS * 86400:
+        run = Run(d.name)
+        meta = run.get()
+        if meta["status"] == "running" and meta["starts"] >= 2:
+            # It was cut off three times in a row: perhaps it is the cause.
+            run.set(status="paused", starts=0, reason="the service ended three times during this step. See: journalctl -u pipeline@" + NAME)
+        elif meta["status"] in ("running", "queued"):
+            run.set(status="stopped" if meta["stop"] else "queued", starts=meta["starts"] + (meta["status"] == "running"))
+            jobs.put(run.id)
+
+
+def delete_old(app):
+    for d in RUNS.iterdir():
+        run = Run(d.name)
+        if run.get()["status"] in ("done", "stopped") and time.time() - (d / "run.json").stat().st_mtime > KEEP_DAYS * 86400:
             app.checkpointer.delete_thread(run.id)
             shutil.rmtree(d)
-        elif meta["status"] in ("running", "queued"):
-            run.set(status="stopped" if meta["stop"] else "queued")
-            jobs.put(run.id)
 
 
 # ------------------------------------------------------------------- the commands
@@ -581,27 +690,34 @@ def start(req, body):
     if not task:
         raise ValueError("say what to do")
     run_id = f"{NAME}-{secrets.token_hex(3)}"
-    d = RUNS / run_id
+    d = UPLOADS / run_id  # becomes a run when it is complete
     d.mkdir(mode=0o700)
+
+    def g(*args):
+        subprocess.run(args, env=GIT_ENV, check=True, capture_output=True, text=True)
     try:
-        (d / "task").write_text(task + "\n")
-        with open(d / "in.bundle", "wb") as f:
-            shutil.copyfileobj(body, f)
-        subprocess.run(["git", "-c", "transfer.fsckObjects=true", "clone", "-q", "--no-checkout", str(d / "in.bundle"), str(d / "repo")], env=GIT_ENV, check=True, capture_output=True, text=True)
-        def g(*a): return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", *a], cwd=d / "repo", env=GIT_ENV, check=True, capture_output=True, text=True).stdout.strip()
         base = req["head"]
         if not re.fullmatch(r"[0-9a-f]{40,64}", base):
             raise ValueError("no commit to start from")
-        g("checkout", "-q", "-B", "work", base)
-        g("remote", "remove", "origin")
+        (d / "task").write_text(task + "\n")
+        with open(d / "in.bundle", "wb") as f:
+            shutil.copyfileobj(body, f)
+        g("git", *GIT_SAFE, "-c", "protocol.file.allow=always", "-c", "transfer.fsckObjects=true", "clone", "-q", "--bare", str(d / "in.bundle"), str(d / "git"))
+        (d / "repo").mkdir()
+        (d / "git" / "info").mkdir(exist_ok=True)
+        (d / "git" / "info" / "attributes").write_text(ATTRIBUTES)
+        g(*git_command(d, "config", "core.bare", "false"))
+        g(*git_command(d, "remote", "remove", "origin"))
+        g(*git_command(d, "checkout", "-q", "-f", "-B", "work", base))
         (d / "in.bundle").unlink()
+        write(d / "run.json", json.dumps({"id": run_id, "status": "queued", "step": "", "reason": "", "base": base, "cost": 0, "costs": {}, "tokens": {}, "starts": 0, "limit": CONF["limit_usd"], "stop": False, "answer": None, "created": time.time()}))
+        d.rename(RUNS / run_id)
     except subprocess.CalledProcessError as e:
         shutil.rmtree(d)
         raise ValueError(f"the repository could not be read: {e.stderr.strip()}") from None
     except BaseException:
-        shutil.rmtree(d)
+        shutil.rmtree(d, ignore_errors=True)
         raise
-    write(d / "run.json", json.dumps({"id": run_id, "status": "queued", "step": "", "reason": "", "base": base, "cost": 0, "costs": {}, "limit": CONF["limit_usd"], "stop": False, "answer": None, "created": time.time()}))
     jobs.put(run_id)
     return Run(run_id)
 
@@ -665,13 +781,13 @@ def handle(req, body):
             raise ValueError("unknown command")
     if do == "fetch":
         out = run.dir / "out.bundle"
-        subprocess.run(["git", "bundle", "create", "-q", str(out), f"pipeline/{run.id}", f"^{meta['base']}"], cwd=run.repo, env=GIT_ENV, check=True, capture_output=True)
+        subprocess.run(git_command(run.dir, "bundle", "create", "-q", str(out), f"pipeline/{run.id}", f"^{meta['base']}"), env=GIT_ENV, check=True, capture_output=True)
         return view(run), out
     answer = view(run)
     if do == "show":
-        parts = [req["part"]] if req.get("part") else ["task", "brief", "plan", "build", "tests", "review", "diff", "log"]
-        if not set(parts) <= {"task", "brief", "plan", "build", "tests", "review", "diff", "log"}:
-            raise ValueError("there is task, brief, plan, build, tests, review, diff and log")
+        parts = [req["part"]] if req.get("part") else ["task", "brief", "plan", "build", "files", "tests", "review", "diff", "log"]
+        if not set(parts) <= {"task", "brief", "plan", "build", "files", "tests", "review", "diff", "log"}:
+            raise ValueError("there is task, brief, plan, build, files, tests, review, diff and log")
         answer["parts"] = {p: run.text(p) for p in parts}
     return answer, None
 
@@ -679,7 +795,7 @@ def handle(req, body):
 def view(run):
     meta = run.get()
     log = run.text("log").splitlines()
-    return {k: meta[k] for k in ("id", "status", "step", "reason", "cost", "costs", "limit", "created")} | {
+    return {k: meta[k] for k in ("id", "status", "step", "reason", "cost", "costs", "tokens", "limit", "created")} | {
         "task": run.text("task").strip(), "last": log[-1] if log else "", "models": {r: CONF[r] for r in ("scout", "plan", "build", "review") if CONF.get(r)}, "tests": CONF["tests"]}
 
 
@@ -697,10 +813,27 @@ class Limited:
         return data
 
 
+def callers():
+    """Root, this user, and OpenCode's. Not the other pipeline, which is in the same group."""
+    found = {0, os.getuid()}
+    try:
+        found.add(pwd.getpwnam("opencode").pw_uid)
+    except KeyError:
+        pass
+    return found
+
+
+CALLERS = callers()
+
+
 class Handler(socketserver.StreamRequestHandler):
     """A line of JSON in, then as many bytes as its "size" says. The same back."""
 
     def handle(self):
+        uid = struct.unpack("3i", self.request.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
+        if uid not in CALLERS:
+            self.wfile.write(b'{"error": "run this as OpenCode\'s user: sudo -iu opencode"}\n')
+            return
         try:
             req = json.loads(self.rfile.readline(1 << 20))
             size = int(req.get("size", 0))
@@ -731,6 +864,8 @@ class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 def main():
     os.umask(0o077)
     RUNS.mkdir(exist_ok=True)
+    shutil.rmtree(UPLOADS, ignore_errors=True)
+    UPLOADS.mkdir()
     # A restart is not the end of a run: leave everything as it stands.
     signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
     SOCKET.unlink(missing_ok=True)

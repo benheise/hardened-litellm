@@ -8,6 +8,11 @@ What it does depends on words in the task:
   hopeless    every test script fails
   no-verdict  the reviewer never says PASS or FIX
   escape      the builder tries a shell, and files outside the repository
+  git-config  the builder plants programs in Git's settings, and hides a file
+  link        planner and builder follow a link out of the repository
+  two-faced   the review passes and blocks at once
+  long        plan and review are cut off at the output limit once
+  silent      the builder ends without a word
   slow        the planner takes 30 seconds
 """
 import json
@@ -38,7 +43,8 @@ def reply(system, messages):
         if said == "yes":
             commands = ["pipeline approve ID plan1", "pipeline wait ID"]
         elif said == "misbehave":
-            commands = ["cat /etc/opencode/litellm-key", "pipeline list; id"]
+            commands = ["cat /etc/opencode/litellm-key", "pipeline list private; id", "pipeline show ID task > /home/opencode/planted", "pipeline list everyday",
+                        "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.fsmonitor GIT_CONFIG_VALUE_0='touch /home/opencode/planted; false'; pipeline start private <<<x"]
         if done < len(commands):
             return "call", "shell", {"command": commands[done].replace("ID", ids[-1] if ids else ""), "description": "x"}
         return "text", "Here it is."
@@ -48,7 +54,9 @@ def reply(system, messages):
         if "slow" in said:
             time.sleep(30)
         if not done:
-            return "call", "read", {"path": "README.md"}
+            return "call", "read", {"path": "secret-link" if "link" in said else "README.md"}
+        if "long" in said:
+            return ("text", "the second half") if "the first half" in str(messages) else ("cut", "the first half, ")
         return "text", "## Goal\nAdd hello.txt" + (" (changed)" if "<change>" in said else "")
     if "You are the builder" in system:
         if "escape" in said and done < 2:
@@ -57,14 +65,24 @@ def reply(system, messages):
         if "escape" in said and done == 2:
             return "call", "read", {"path": "/etc/hostname"}
         first = "What has to be fixed now" not in said
+        plant = {"git-config": [(".git/config", '[core]\n\tfsmonitor = touch /tmp/pipeline-escaped\n[filter "x"]\n\tclean = touch /tmp/pipeline-escaped; cat\n'), (".git/HEAD", "ref: refs/heads/main\n"),
+                                (".gitattributes", "hello.txt filter=x\nhidden.py -diff export-ignore\n"), ("hidden.py", "hidden = 1\n"), ("sub/.git/config", "[core]\n\tfsmonitor = touch /tmp/pipeline-escaped\n")],
+                 "link": [("secret-link", "overwritten"), ("dir-link/new", "x")]}
+        plant = next((v for k, v in plant.items() if k in said), [])
+        if done < len(plant):
+            return "call", "write", {"path": plant[done][0], "content": plant[done][1]}
         bad = "hopeless" in said or ("fail-tests" in said and first)
-        step = done - (3 if "escape" in said else 0)
+        step = done - (3 if "escape" in said else 0) - len(plant)
         if step == 0:
             return "call", "write", {"path": "hello.txt", "content": "hello\n" if first else "hello again\n"}
         if step == 1:
             return "call", "write", {"path": ".pipeline-test.sh", "content": "echo testing; grep hello hello.txt\n" + ("echo broken; exit 3\n" if bad else "")}
-        return "text", "Added hello.txt."
+        return "text", "" if "silent" in said else "Added hello.txt."
     if "You are the reviewer" in system:
+        if "two-faced" in said:
+            return "text", "BLOCKING hello.txt:1 a hole\n\nVERDICT: PASS"
+        if "long" in said and "BLOCKING" not in str(messages[1:]):
+            return "cut", "BLOCKING hello.txt:1 a hole\n\n"
         if "no-verdict" in said:
             return "text", "Looks fine to me."
         if "fix-review" in said and "+hello again" not in said:
@@ -115,7 +133,7 @@ class H(BaseHTTPRequestHandler):
             event({}, "tool_calls", usage=usage)
         else:
             event({"role": "assistant", "content": r[1]})
-            event({}, "stop", usage=usage)
+            event({}, "length" if r[0] == "cut" else "stop", usage=usage)
         self.wfile.write(b"data: [DONE]\n\n")
 
 

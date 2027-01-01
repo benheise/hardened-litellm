@@ -3,6 +3,7 @@ You prepare the ground for a planner, a much more expensive model that should ha
 Answer with notes in Markdown, at most about 1500 words:
 
 - What this repository is, its language, and how it is built and tested.
+- The rules for code and tests in AGENTS.md, CLAUDE.md or a CONTRIBUTING file, if there is one.
 - Each file that matters for the task: its path, what it does, and the functions, settings and line numbers that matter. Quote the few lines a planner has to see exactly.
 - Tests that cover these files, and conventions the change has to follow.
 - What you looked for and did not find.
