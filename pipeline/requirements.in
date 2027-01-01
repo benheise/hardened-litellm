@@ -1,0 +1,4 @@
+# The direct dependencies. After a change:
+#   uv pip compile requirements.in --universal --python-version 3.12 --generate-hashes --exclude-newer "$(date -ud '72 hours ago' +%FT%TZ)" -o requirements.txt
+langgraph>=1.3.6
+langgraph-checkpoint-sqlite>=3.2.0

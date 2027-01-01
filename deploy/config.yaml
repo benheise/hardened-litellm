@@ -34,6 +34,26 @@ model_list:
       cache_read_input_token_cost: 0.0000004
       output_cost_per_token: 0.00002
   # <<< opencode
+  # >>> glm: GLM-5.3, which plans and reviews in the coding pipelines; added like the block above
+  # DeepInfra's price is a discount without an end date; without it: 0.90, 0.20 and 4.00 USD per million.
+  - model_name: glm-everyday
+    litellm_params:
+      model: deepinfra/zai-org/GLM-5.3
+      api_key: os.environ/DEEPINFRA_API_KEY
+      allowed_openai_params: [reasoning_effort]
+      input_cost_per_token: 0.000000563
+      cache_read_input_token_cost: 0.000000125
+      output_cost_per_token: 0.0000025
+  # Private, like the two above: no fallback, no second entry with this name.
+  - model_name: glm-private
+    litellm_params:
+      model: hosted_vllm/glm-5-3
+      api_base: http://tinfoil:3301/v1
+      api_key: os.environ/TINFOIL_API_KEY
+      input_cost_per_token: 0.0000018
+      cache_read_input_token_cost: 0.00000045
+      output_cost_per_token: 0.00000575
+  # <<< glm
   # Each entry opens every model of one provider, under its own name, for
   # example "anthropic/claude-haiku-5-5". An entry without a key file does
   # nothing: its requests fail. Delete the providers you don't use. A new one

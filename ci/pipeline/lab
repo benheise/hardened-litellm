@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# A stand-in for the OpenCode VM's `lab`: a VM is a folder. Notes each call.
+set -euo pipefail
+cd "$HOME/lab"
+vm() { echo "$HOME/vms/$1"; }
+echo "$*" | head -1 | cut -c1-60 >>"$HOME/lab-calls"
+cmd=$1; shift
+case "$cmd" in
+  list) printf 'ID\tNAME\n5150\tsomeone-elses\n' ;;
+  plan) [[ ! -e "$HOME/lab-broken" ]] || { echo "the storage is full"; exit 1; } ;;
+  apply)
+    mkdir -p "$HOME/vms"
+    for v in "$HOME"/vms/*; do [[ ! -d "$v" ]] || jq -e --arg n "$(basename "$v")" '.vms[$n]' vms.auto.tfvars.json >/dev/null || rm -rf "$v"; done
+    jq -r '.vms | keys[]' vms.auto.tfvars.json | while read -r n; do mkdir -p "$(vm "$n")"; done
+    jq -c .vms vms.auto.tfvars.json >>"$HOME/lab-vms" ;;
+  ssh) d=$(vm "$1"); shift; cd "$d"; PATH=$PATH exec bash -c "${*//cloud-init status --wait/true}" ;;
+  copy) cp "$1" "$(vm "${2%%:*}")/${2#*:}" ;;
+  *) exit 2 ;;
+esac

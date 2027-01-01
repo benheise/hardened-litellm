@@ -1,0 +1,51 @@
+[Unit]
+Description=Coding pipeline: %i
+Wants=network-online.target
+After=network-online.target nftables.service
+
+[Service]
+User=pipeline-%i
+Group=opencode
+SupplementaryGroups=lab
+# The key goes to this service only. Each pipeline has its own.
+LoadCredential=litellm-key:/etc/opencode-pipeline/%i.key
+Environment=LANG=C.UTF-8 PATH=/usr/local/bin:/usr/bin:/bin PYTHONDONTWRITEBYTECODE=1
+StateDirectory=pipeline-%i
+StateDirectoryMode=0700
+RuntimeDirectory=pipeline-%i
+RuntimeDirectoryMode=0750
+# Without its firewall it must not start.
+ExecStartPre=+/usr/local/sbin/pipeline-firewall %i
+ExecStart=/opt/pipeline/venv/bin/python -I /opt/pipeline/runner.py %i
+Restart=always
+RestartSec=5
+KillMode=control-group
+TimeoutStopSec=20
+
+# The OpenCode inside takes settings from /etc/opencode before its own, and
+# those are for the OpenCode you talk to, with another key.
+TemporaryFileSystem=/etc/opencode:ro
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
+MemoryMax=60%
+TasksMax=1000
+
+[Install]
+WantedBy=multi-user.target

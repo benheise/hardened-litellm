@@ -136,7 +136,7 @@ case "${1:-}" in
     ok "an existing stack is opened to the network and closed again, and goes back when that fails"
     # As a stack from before: without the Tinfoil proxy and the new models.
     sudo sed -i '/^  tinfoil:/,/^  db:/{/^  db:/!d}; s/,tinfoil$//; /AIOHTTP_TTL/d; /sysctls:/,+1d' $S/compose.yaml
-    sudo sed -i '/# >>> opencode/,/# <<< opencode/d' $S/config.yaml
+    sudo sed -i '/# >>> opencode/,/# <<< opencode/d; /# >>> glm/,/# <<< glm/d' $S/config.yaml
     sudo sed -i '/deepinfra/d; /tinfoil/d' $S/egress-allow.txt
     ! sudo cat $S/compose.yaml $S/config.yaml $S/egress-allow.txt | grep -v '^ *#' | grep -iE 'tinfoil|deepinfra' || fail "the old stack is not old"
     sudo docker compose -p litellm -f $S/compose.yaml up -d --force-recreate egress litellm
@@ -175,13 +175,14 @@ case "${1:-}" in
     key=$(sudo cat $S/secrets/opencode/LITELLM_KEY)
     want='["anthropic/claude-haiku-5-5","anthropic/claude-opus-5-6","anthropic/claude-sonnet-5-6","deepseek-everyday"'
     if sudo docker inspect litellm-tinfoil >/dev/null 2>&1; then
-      want+=',"deepseek-private","kimi-private"'
+      want+=',"deepseek-private","glm-everyday","glm-private","kimi-private"'
       grep -Eq "Tinfoil does not answer .*: 401" <<<"$out" || fail "the request did not reach Tinfoil, which has to refuse the key"
       sudo litellm-update.sh --tinfoil --status || fail "the Tinfoil proxy does not work"
       got=$(api "$(sudo cat $S/secrets/opencode/LITELLM_KEY_PRIVATE)" /v1/models | jq -c '[.data[].id] | sort')
-      [[ "$got" == '["deepseek-private","kimi-private"]' ]] || fail "the private key gives $got"
+      [[ "$got" == '["deepseek-private","glm-private","kimi-private"]' ]] || fail "the private key gives $got"
     else
       grep -q "no release of the Tinfoil proxy" <<<"$out" || fail "the Tinfoil proxy does not run"
+      want+=',"glm-everyday"'
       echo "SKIP  the Tinfoil proxy and the private key: no image is published yet"
     fi
     got=$(api "$key" /v1/models | jq -c '[.data[].id] | sort')
@@ -190,7 +191,10 @@ case "${1:-}" in
     [[ "$(api "$key" /key/list -o /dev/null -w '%{http_code}')" != 200 ]] || fail "OpenCode's key can manage keys"
     api "$(master)" /key/update -d "{\"key\": \"$key\", \"max_budget\": 7}" >/dev/null
     sudo rm $S/secrets/litellm/ANTHROPIC_API_KEY
+    # As a stack that was set up for OpenCode before GLM came.
+    sudo sed -i '/# >>> glm/,/# <<< glm/d' $S/config.yaml
     install --opencode
+    [[ "$(sudo grep -c 'model_name: glm-' $S/config.yaml)" == 2 ]] || fail "GLM was not added to an older setup"
     [[ "$(sudo cat $S/secrets/opencode/LITELLM_KEY)" == "$key" ]] || fail "a second run made another key"
     [[ "$(api "$(master)" "/key/info?key=$key" | jq -r .info.max_budget)" == 7* ]] || fail "a second run changed the budget"
     ! grep -q anthropic <<<"$(api "$key" /v1/models)" || fail "a second run kept a provider without a key"

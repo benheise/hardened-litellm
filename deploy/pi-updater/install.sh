@@ -683,13 +683,13 @@ if [ "$OPENCODE" = 1 ] && ! any_key; then
 fi
 if [ "$OPENCODE" = 1 ]; then
   step "Setting up the stack for OpenCode"
-  # Reads a config.yaml: which of the three models are in it, and which of
+  # Reads a config.yaml: which of its own models are in it, and which of
   # OpenCode's models it can serve. Refuses one that could send a private
   # prompt to another provider.
   check_config='
 import fnmatch, json, os, sys, yaml
 config = yaml.safe_load(sys.stdin)
-private = ("deepseek-private", "kimi-private")
+private = ("deepseek-private", "kimi-private", "glm-private")
 entries = config.get("model_list") or []
 names = [str(e["model_name"]) for e in entries]
 for e in entries:
@@ -699,7 +699,8 @@ for e in entries:
             sys.exit(e["model_name"] + " does not go to the Tinfoil proxy (api_base http://tinfoil:3301/v1)")
         if params.get("fallbacks"):
             sys.exit(e["model_name"] + " has a fallback")
-for n in ("deepseek-everyday", *private):
+everyday = ("deepseek-everyday", "glm-everyday")
+for n in (*everyday, *private):
     if names.count(n) > 1:
         sys.exit(n + " is in it more than once")
 for section in ("litellm_settings", "router_settings"):
@@ -713,7 +714,7 @@ for section in ("litellm_settings", "router_settings"):
     if any(p in (settings.get("model_group_alias") or {}) for p in private):
         sys.exit("model_group_alias gives a private model another target")
 wanted = {p: list(v["models"]) for p, v in json.loads(os.environ["TEMPLATE"])["provider"].items()}
-print(json.dumps({"present": [n for n in ("deepseek-everyday", *private) if n in names],
+print(json.dumps({"present": [n for n in (*everyday, *private) if n in names],
     "usable": {p: [m for m in models if any(m == n or ("*" in n and "/" in n and fnmatch.fnmatch(m, n)) for n in names)] for p, models in wanted.items()}}))
 '
   read_config() { docker exec -i -e TEMPLATE="$(jq -c . "$SRC/deploy/opencode/opencode.json")" litellm python -c "$check_config" <"$1" 2>"$t/why"; }
@@ -736,14 +737,19 @@ print(json.dumps({"present": [n for n in ("deepseek-everyday", *private) if n in
   { grep -q '^  tinfoil:' "$t/compose.yaml" && grep -Eq '^ *NO_PROXY:.*,tinfoil' "$t/compose.yaml"; } || die "$FILE has an unusual layout, so the Tinfoil proxy could not be added. Nothing was changed."
 
   found=$(read_config "$t/config.yaml") || die "$DIR/config.yaml can't be used for this: $(tail -1 "$t/why"). Nothing was changed."
-  if [ "$(jq '.present | length' <<<"$found")" = 0 ] && ! grep -q '>>> opencode' "$t/config.yaml"; then
-    block=$(sed -n '/^  # >>> opencode/,/^  # <<< opencode/p' "$SRC/deploy/config.yaml" | sed 's/^  //')
+  # Two blocks, because GLM came later. A block that you took out stays out as
+  # long as its marker, or one of its models, is there.
+  for b in "glm glm-everyday glm-private" "opencode deepseek-everyday deepseek-private kimi-private"; do
+    read -r mark wanted <<<"$b"
+    if grep -q ">>> $mark" "$t/config.yaml" || jq -e --arg w "$wanted" '.present - (.present - ($w | split(" "))) | length > 0' <<<"$found" >/dev/null; then continue; fi
+    block=$(sed -n "/^  # >>> $mark/,/^  # <<< $mark/p" "$SRC/deploy/config.yaml" | sed 's/^  //')
     # As far to the right as the list's first item.
     indent=$(awk '/^model_list:/ { on = 1; next } on && /^ *- / { sub(/-.*/, ""); print; exit } on && /^[^ #]/ { exit }' "$t/config.yaml")
-    BLOCK=$(sed "s/^/$indent/" <<<"$block") awk '{ print } /^model_list: *(#.*)?$/ && !done { print ENVIRON["BLOCK"]; done = 1 }' "$DIR/config.yaml" >"$t/config.yaml"
-    found=$(read_config "$t/config.yaml") && [ "$(jq '.present | length' <<<"$found")" = 3 ] ||
+    cp "$t/config.yaml" "$t/config.before"
+    BLOCK=$(sed "s/^/$indent/" <<<"$block") awk '{ print } /^model_list: *(#.*)?$/ && !done { print ENVIRON["BLOCK"]; done = 1 }' "$t/config.before" >"$t/config.yaml"
+    found=$(read_config "$t/config.yaml") && jq -e --arg w "$wanted" '($w | split(" ")) - .present == []' <<<"$found" >/dev/null ||
       die "DeepInfra and Tinfoil could not be added to the model_list in $DIR/config.yaml. Nothing was changed. Copy them from $SRC/deploy/config.yaml and run this again."
-  fi
+  done
   [ -z "$(tail -c1 "$t/egress-allow.txt")" ] || echo >>"$t/egress-allow.txt"
   for h in api.deepinfra.com '*.tinfoil.sh'; do
     grep -qxF "$h" <<<"$(sed 's/#.*//' "$t/egress-allow.txt" | tr -d ' \t')" || echo "$h" >>"$t/egress-allow.txt"

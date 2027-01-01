@@ -1,0 +1,50 @@
+name: pipeline
+
+# Runs the coding pipelines with the real LangGraph and OpenCode, and stand-ins
+# for the models and the lab. Publishes nothing.
+on:
+  push:
+    branches: ["**"]
+    paths: ["pipeline/**", "ci/pipeline/**", "ci/test-pipeline*.sh", "deploy/opencode/**", ".github/workflows/pipeline.yml"]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: pipeline-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  OPENCODE: "@opencode/cli-linux-x64-baseline@2.7.0"
+
+jobs:
+  runs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: shellcheck -x pipeline/setup.sh pipeline/vm/pipeline-firewall ci/test-pipeline.sh ci/test-pipeline-setup.sh ci/pipeline/lab
+      - name: OpenCode, LangGraph
+        run: |
+          mkdir /tmp/oc && cd /tmp/oc && npm pack --silent "$OPENCODE" && tar -xzf ./*.tgz
+          python3 -m venv /tmp/venv
+          /tmp/venv/bin/pip -q install --require-hashes --only-binary :all: -r "$GITHUB_WORKSPACE/pipeline/requirements.txt"
+      - run: ci/test-pipeline.sh /tmp/venv/bin/python /tmp/oc/package/bin/opencode
+
+  setup:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: OpenCode
+        run: |
+          mkdir /tmp/oc && cd /tmp/oc && npm pack --silent "$OPENCODE" && tar -xzf ./*.tgz
+      - run: sudo ci/test-pipeline-setup.sh /tmp/oc/package/bin/opencode

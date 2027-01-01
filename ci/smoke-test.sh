@@ -111,7 +111,7 @@ for path in /v1/chat/completions /v1/messages /v1/responses; do
 done
 ok "keys in a prompt are replaced before it leaves, and a commit hash is not"
 
-for m in deepseek-private kimi-private; do
+for m in deepseek-private kimi-private glm-private; do
   got=$(api "$key" /v1/chat/completions -d "{\"model\":\"$m\",\"messages\":[{\"role\":\"user\",\"content\":\"private-prompt\"}]}" -D "$t/headers")
   grep -q 'I got: .*private-prompt' <<<"$got" || fail "$m does not reach the Tinfoil proxy: $got"
   grep -Eqi '^x-litellm-response-cost: *[0-9.e-]*[1-9]' "$t/headers" || fail "$m has no price, so budgets don't count it"

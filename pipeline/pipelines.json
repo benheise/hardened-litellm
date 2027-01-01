@@ -1,0 +1,32 @@
+{
+  "private": {
+    "scout": "pi-private/deepseek-private",
+    "plan": "pi-private/kimi-private",
+    "build": "pi-private/deepseek-private",
+    "review": "pi-private/glm-private",
+    "effort": {
+      "plan": "high",
+      "review": "high"
+    },
+    "max_output": 32768,
+    "attempts": 3,
+    "limit_usd": 8,
+    "tests": "lab",
+    "test_minutes": 30
+  },
+  "everyday": {
+    "scout": null,
+    "plan": "pi-everyday/glm-everyday",
+    "build": "pi-everyday/deepseek-everyday",
+    "review": "pi-everyday/glm-everyday",
+    "effort": {
+      "plan": "high",
+      "review": "high"
+    },
+    "max_output": 32768,
+    "attempts": 3,
+    "limit_usd": 2,
+    "tests": "lab",
+    "test_minutes": 30
+  }
+}
